@@ -58,11 +58,11 @@ pub mod cuda_dit {
     use ert_kernels::CudaKernelContext;
     use ert_tensor::{CudaGraphPool, CudaRuntime, GraphBucketKey};
 
-    use crate::weights::ShardedSafetensors;
+    use crate::weights::{LinearWeight, ShardedSafetensors};
 
     enum AttnProjWeights {
         Cross {
-            q_w: CudaSlice<half::bf16>,
+            q_w: LinearWeight,
             q_b: CudaSlice<half::bf16>,
             k_w: CudaSlice<half::bf16>,
             k_b: CudaSlice<half::bf16>,
@@ -70,18 +70,18 @@ pub mod cuda_dit {
             v_b: CudaSlice<half::bf16>,
         },
         SelfFused {
-            qkv_w: CudaSlice<half::bf16>, // [3*1536, 1536]
+            qkv_w: LinearWeight, // [3*1536, 1536]
             qkv_b: CudaSlice<half::bf16>, // [3*1536]
         },
     }
 
     struct DitBlockWeights {
         attn: AttnProjWeights,
-        o_w: CudaSlice<half::bf16>,
+        o_w: LinearWeight,
         o_b: CudaSlice<half::bf16>,
-        ff1_w: CudaSlice<half::bf16>,
+        ff1_w: LinearWeight,
         ff1_b: CudaSlice<half::bf16>,
-        ff2_w: CudaSlice<half::bf16>,
+        ff2_w: LinearWeight,
         ff2_b: CudaSlice<half::bf16>,
     }
 
@@ -126,6 +126,10 @@ pub mod cuda_dit {
         dec1_act_bf16: CudaSlice<half::bf16>,
         vel_bf16: CudaSlice<half::bf16>,
         vel_f32: CudaSlice<f32>,
+        use_fp8: bool,
+        fp8_scratch: CudaSlice<u8>,
+        fp8_scale_norm: CudaSlice<f32>,
+        fp8_scale_act: CudaSlice<f32>,
         graph_pool: CudaGraphPool,
     }
 
@@ -137,10 +141,34 @@ pub mod cuda_dit {
             horizon: usize,
             prefix_len: usize,
         ) -> Result<Self, String> {
+            Self::from_sharded_dir_with_precision(archive, rt, embodiment_id, horizon, prefix_len, false)
+        }
+
+        pub fn from_sharded_dir_with_precision(
+            archive: &ShardedSafetensors,
+            rt: &CudaRuntime,
+            embodiment_id: usize,
+            horizon: usize,
+            prefix_len: usize,
+            use_fp8: bool,
+        ) -> Result<Self, String> {
             let (action_dim, hidden, ffn_dim, num_heads, head_dim, vlm_dim) =
                 (132usize, 1536usize, 6144usize, 32usize, 48usize, 2048usize);
 
             let up_b = |n: &str| archive.upload_bf16(n, rt).map(|(_, d)| d).map_err(|e| e.to_string());
+            let up_lin = |names: &[&str]| -> Result<LinearWeight, String> {
+                if use_fp8 {
+                    archive
+                        .upload_concat_fp8_e4m3(names, rt)
+                        .map(LinearWeight::Fp8)
+                        .map_err(|e| e.to_string())
+                } else {
+                    archive
+                        .upload_concat_bf16(names, rt)
+                        .map(LinearWeight::Bf16)
+                        .map_err(|e| e.to_string())
+                }
+            };
             let enc_w1 = archive
                 .upload_embodiment_linear_bf16("action_head.action_encoder.W1.W", embodiment_id, rt)
                 .map_err(|e| e.to_string())?;
@@ -166,8 +194,9 @@ pub mod cuda_dit {
             for l in 0..32 {
                 let p = format!("action_head.model.transformer_blocks.{l}");
                 let attn = if l % 2 == 0 {
+                    let qn = format!("{p}.attn1.to_q.weight");
                     AttnProjWeights::Cross {
-                        q_w: up_b(&format!("{p}.attn1.to_q.weight"))?,
+                        q_w: up_lin(&[&qn])?,
                         q_b: up_b(&format!("{p}.attn1.to_q.bias"))?,
                         k_w: up_b(&format!("{p}.attn1.to_k.weight"))?,
                         k_b: up_b(&format!("{p}.attn1.to_k.bias"))?,
@@ -186,17 +215,22 @@ pub mod cuda_dit {
                         format!("{p}.attn1.to_v.bias"),
                     );
                     AttnProjWeights::SelfFused {
-                        qkv_w: archive.upload_concat_bf16(&[&qw, &kw, &vw], rt).map_err(|e| e.to_string())?,
+                        qkv_w: up_lin(&[&qw, &kw, &vw])?,
                         qkv_b: archive.upload_concat_bf16(&[&qb, &kb, &vb], rt).map_err(|e| e.to_string())?,
                     }
                 };
+                let (on, f1n, f2n) = (
+                    format!("{p}.attn1.to_out.0.weight"),
+                    format!("{p}.ff.net.0.proj.weight"),
+                    format!("{p}.ff.net.2.weight"),
+                );
                 blocks.push(DitBlockWeights {
                     attn,
-                    o_w: up_b(&format!("{p}.attn1.to_out.0.weight"))?,
+                    o_w: up_lin(&[&on])?,
                     o_b: up_b(&format!("{p}.attn1.to_out.0.bias"))?,
-                    ff1_w: up_b(&format!("{p}.ff.net.0.proj.weight"))?,
+                    ff1_w: up_lin(&[&f1n])?,
                     ff1_b: up_b(&format!("{p}.ff.net.0.proj.bias"))?,
-                    ff2_w: up_b(&format!("{p}.ff.net.2.weight"))?,
+                    ff2_w: up_lin(&[&f2n])?,
                     ff2_b: up_b(&format!("{p}.ff.net.2.bias"))?,
                 });
             }
@@ -249,6 +283,10 @@ pub mod cuda_dit {
                 dec1_act_bf16: ab(horizon * 1024)?,
                 vel_bf16: ab(horizon * action_dim)?,
                 vel_f32: af(horizon * action_dim)?,
+                use_fp8,
+                fp8_scratch: s.alloc_zeros::<u8>(horizon * ffn_dim).map_err(|e| e.to_string())?,
+                fp8_scale_norm: s.clone_htod(&[16.0_f32 / 448.0]).map_err(|e| e.to_string())?,
+                fp8_scale_act: s.clone_htod(&[64.0_f32 / 448.0]).map_err(|e| e.to_string())?,
                 graph_pool: CudaGraphPool::new(),
             })
         }
@@ -302,13 +340,32 @@ pub mod cuda_dit {
 
                 let mut ci = 0usize;
                 for blk in &self.blocks {
-                    kernels
-                        .layernorm_no_affine_f32_to_bf16_cuda(&self.h_f32, &mut self.norm_bf16, h, d, 1e-6)
-                        .map_err(map_k)?;
+                    if self.use_fp8 {
+                        kernels
+                            .layernorm_no_affine_f32_to_fp8_cuda(&self.h_f32, &mut self.fp8_scratch, h, d, 1e-6, 28.0)
+                            .map_err(map_k)?;
+                    } else {
+                        kernels
+                            .layernorm_no_affine_f32_to_bf16_cuda(&self.h_f32, &mut self.norm_bf16, h, d, 1e-6)
+                            .map_err(map_k)?;
+                    }
 
                     match &blk.attn {
                         AttnProjWeights::Cross { q_w, q_b, .. } => {
-                            rt.linear_bf16(&self.norm_bf16, q_w, Some(q_b), &mut self.q_bf16, h, d, d)?;
+                            match q_w {
+                                LinearWeight::Bf16(w) => rt.linear_bf16(&self.norm_bf16, w, Some(q_b), &mut self.q_bf16, h, d, d)?,
+                                LinearWeight::Fp8(w) => rt.linear_fp8_e4m3(
+                                    &self.fp8_scratch,
+                                    &self.fp8_scale_norm,
+                                    &w.data,
+                                    &w.scale,
+                                    Some(q_b),
+                                    &mut self.q_bf16,
+                                    h,
+                                    d,
+                                    d,
+                                )?,
+                            }
                             kernels
                                 .sdpa_flash_shd_bf16_cuda(
                                     &self.q_bf16,
@@ -331,7 +388,20 @@ pub mod cuda_dit {
                             ci += 1;
                         }
                         AttnProjWeights::SelfFused { qkv_w, qkv_b } => {
-                            rt.linear_bf16(&self.norm_bf16, qkv_w, Some(qkv_b), &mut self.qkv_bf16, h, d, 3 * d)?;
+                            match qkv_w {
+                                LinearWeight::Bf16(w) => rt.linear_bf16(&self.norm_bf16, w, Some(qkv_b), &mut self.qkv_bf16, h, d, 3 * d)?,
+                                LinearWeight::Fp8(w) => rt.linear_fp8_e4m3(
+                                    &self.fp8_scratch,
+                                    &self.fp8_scale_norm,
+                                    &w.data,
+                                    &w.scale,
+                                    Some(qkv_b),
+                                    &mut self.qkv_bf16,
+                                    h,
+                                    d,
+                                    3 * d,
+                                )?,
+                            }
                             kernels
                                 .sdpa_flash_shd_bf16_cuda(
                                     &self.qkv_bf16,
@@ -354,28 +424,73 @@ pub mod cuda_dit {
                         }
                     }
 
-                    rt.linear_bf16(
-                        &self.attn_shd_bf16,
-                        &blk.o_w,
-                        Some(&blk.o_b),
-                        &mut self.attn_out_bf16,
-                        h,
-                        d,
-                        d,
-                    )?;
+                    match &blk.o_w {
+                        LinearWeight::Bf16(w) => rt.linear_bf16(&self.attn_shd_bf16, w, Some(&blk.o_b), &mut self.attn_out_bf16, h, d, d)?,
+                        LinearWeight::Fp8(w) => {
+                            kernels
+                                .bf16_to_fp8_static_cuda(&self.attn_shd_bf16, &mut self.fp8_scratch, h * d, 28.0)
+                                .map_err(map_k)?;
+                            rt.linear_fp8_e4m3(
+                                &self.fp8_scratch,
+                                &self.fp8_scale_norm,
+                                &w.data,
+                                &w.scale,
+                                Some(&blk.o_b),
+                                &mut self.attn_out_bf16,
+                                h,
+                                d,
+                                d,
+                            )?;
+                        }
+                    }
                     kernels
                         .add_bf16_to_f32_inplace_cuda(&mut self.h_f32, &self.attn_out_bf16, h * d)
                         .map_err(map_k)?;
 
-                    // FFN: LayerNorm -> Linear(1536->6144) -> GELU -> Linear(6144->1536) + residual
-                    kernels
-                        .layernorm_no_affine_f32_to_bf16_cuda(&self.h_f32, &mut self.norm_bf16, h, d, 1e-6)
-                        .map_err(map_k)?;
-                    rt.linear_bf16(&self.norm_bf16, &blk.ff1_w, Some(&blk.ff1_b), &mut self.ff1_bf16, h, d, ffn)?;
-                    kernels
-                        .gelu_bf16_fp32acc_cuda(&self.ff1_bf16, &mut self.ff_act_bf16, h * ffn)
-                        .map_err(map_k)?;
-                    rt.linear_bf16(&self.ff_act_bf16, &blk.ff2_w, Some(&blk.ff2_b), &mut self.ff2_bf16, h, ffn, d)?;
+                    // FFN: LayerNorm(->FP8) -> Linear(1536->6144) -> GELU(->FP8) -> Linear(6144->1536) + residual
+                    match (&blk.ff1_w, &blk.ff2_w) {
+                        (LinearWeight::Fp8(w1), LinearWeight::Fp8(w2)) => {
+                            kernels
+                                .layernorm_no_affine_f32_to_fp8_cuda(&self.h_f32, &mut self.fp8_scratch, h, d, 1e-6, 28.0)
+                                .map_err(map_k)?;
+                            rt.linear_fp8_e4m3(
+                                &self.fp8_scratch,
+                                &self.fp8_scale_norm,
+                                &w1.data,
+                                &w1.scale,
+                                Some(&blk.ff1_b),
+                                &mut self.ff1_bf16,
+                                h,
+                                d,
+                                ffn,
+                            )?;
+                            kernels
+                                .gelu_bf16_to_fp8_cuda(&self.ff1_bf16, &mut self.fp8_scratch, h * ffn, 7.0)
+                                .map_err(map_k)?;
+                            rt.linear_fp8_e4m3(
+                                &self.fp8_scratch,
+                                &self.fp8_scale_act,
+                                &w2.data,
+                                &w2.scale,
+                                Some(&blk.ff2_b),
+                                &mut self.ff2_bf16,
+                                h,
+                                ffn,
+                                d,
+                            )?;
+                        }
+                        (LinearWeight::Bf16(w1), LinearWeight::Bf16(w2)) => {
+                            kernels
+                                .layernorm_no_affine_f32_to_bf16_cuda(&self.h_f32, &mut self.norm_bf16, h, d, 1e-6)
+                                .map_err(map_k)?;
+                            rt.linear_bf16(&self.norm_bf16, w1, Some(&blk.ff1_b), &mut self.ff1_bf16, h, d, ffn)?;
+                            kernels
+                                .gelu_bf16_fp32acc_cuda(&self.ff1_bf16, &mut self.ff_act_bf16, h * ffn)
+                                .map_err(map_k)?;
+                            rt.linear_bf16(&self.ff_act_bf16, w2, Some(&blk.ff2_b), &mut self.ff2_bf16, h, ffn, d)?;
+                        }
+                        _ => unreachable!(),
+                    }
                     kernels
                         .add_bf16_to_f32_inplace_cuda(&mut self.h_f32, &self.ff2_bf16, h * d)
                         .map_err(map_k)?;

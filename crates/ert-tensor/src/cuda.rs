@@ -5,8 +5,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use cudarc::cublaslt::{CudaBlasLT, Matmul, MatmulConfig};
-use cudarc::driver::{sys, CudaContext, CudaGraph, CudaSlice, CudaStream, CudaView, CudaViewMut};
+use cudarc::cublaslt::{result as lt_result, sys as lt_sys, CudaBlasLT, Matmul, MatmulConfig};
+use cudarc::driver::{sys, CudaContext, CudaGraph, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr, DevicePtrMut};
 
 use crate::{align_up, TensorError, CUDA_ALIGN_BYTES};
 
@@ -23,6 +23,17 @@ pub struct CudaRuntime {
     ctx: Arc<CudaContext>,
     compute_stream: Arc<CudaStream>,
     blas_lt: CudaBlasLT,
+    lt_handle: lt_sys::cublasLtHandle_t,
+    lt_workspace: CudaSlice<u8>,
+}
+
+impl Drop for CudaRuntime {
+    fn drop(&mut self) {
+        if !self.lt_handle.is_null() {
+            let _ = unsafe { lt_result::destroy_handle(self.lt_handle) };
+            self.lt_handle = std::ptr::null_mut();
+        }
+    }
 }
 
 impl CudaRuntime {
@@ -38,7 +49,17 @@ impl CudaRuntime {
             .map_err(|e| TensorError::CudaDriver(format!("CudaContext::new_stream: {e}")))?;
         let blas_lt = CudaBlasLT::new(compute_stream.clone())
             .map_err(|e| TensorError::CudaDriver(format!("CudaBlasLT::new: {e}")))?;
-        Ok(Self { ctx, compute_stream, blas_lt })
+        let lt_handle = lt_result::create_handle()
+            .map_err(|e| TensorError::CudaDriver(format!("cublasLtCreate: {e:?}")))?;
+        let lt_workspace = unsafe { compute_stream.alloc::<u8>(33_554_432) }
+            .map_err(|e| TensorError::CudaDriver(format!("alloc lt_workspace: {e}")))?;
+        Ok(Self {
+            ctx,
+            compute_stream,
+            blas_lt,
+            lt_handle,
+            lt_workspace,
+        })
     }
 
     pub fn context(&self) -> &Arc<CudaContext> {
@@ -128,6 +149,186 @@ impl CudaRuntime {
         };
         unsafe { self.blas_lt.matmul(cfg, weight, x, out, bias, None) }
             .map_err(|e| TensorError::CudaDriver(format!("CudaBlasLT::linear_bf16: {e:?}")))
+    }
+
+    /// Native Blackwell/Hopper FP8 (`CUDA_R_8F_E4M3`) Tensor Core `nn.Linear` via `cublasLt`:
+    /// `out_bf16[m, n] = (x_fp8[m, k] * x_scale) @ (weight_fp8[n, k] * w_scale)^T (+ bias_bf16[n])`.
+    /// Cuts weight memory bandwidth 2x vs BF16 while accumulating in FP32 and writing BF16.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_fp8_e4m3(
+        &self,
+        x_fp8: &CudaSlice<u8>,
+        x_scale: &CudaSlice<f32>,
+        weight_fp8: &CudaSlice<u8>,
+        w_scale: &CudaSlice<f32>,
+        bias_bf16: Option<&CudaSlice<half::bf16>>,
+        out_bf16: &mut CudaSlice<half::bf16>,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<(), TensorError> {
+        let map_lt = |ctx: &str, e: cudarc::cublaslt::result::CublasError| {
+            TensorError::CudaDriver(format!("cublasLt FP8 {ctx}: {e:?}"))
+        };
+        let stream = &self.compute_stream;
+        let (a_ptr, _ga) = weight_fp8.device_ptr(stream);
+        let (b_ptr, _gb) = x_fp8.device_ptr(stream);
+        let (d_ptr, _gd) = out_bf16.device_ptr_mut(stream);
+        let (a_scale_ptr, _gas) = w_scale.device_ptr(stream);
+        let (b_scale_ptr, _gbs) = x_scale.device_ptr(stream);
+        let (ws_ptr, _gws) = self.lt_workspace.device_ptr(stream);
+        let ws_size = self.lt_workspace.len();
+
+        unsafe {
+            let desc = lt_result::create_matmul_desc(
+                lt_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                lt_sys::cudaDataType_t::CUDA_R_32F,
+            )
+            .map_err(|e| map_lt("create_matmul_desc", e))?;
+
+            let trans_a: i32 = 1; // CUBLAS_OP_T
+            let trans_b: i32 = 0; // CUBLAS_OP_N
+            let fast_acc: i8 = 1;
+            let a_sc_dev = a_scale_ptr as *const core::ffi::c_void;
+            let b_sc_dev = b_scale_ptr as *const core::ffi::c_void;
+
+            let _ = lt_result::set_matmul_desc_attribute(
+                desc,
+                lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSA,
+                &trans_a as *const _ as *const _,
+                core::mem::size_of_val(&trans_a),
+            );
+            let _ = lt_result::set_matmul_desc_attribute(
+                desc,
+                lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSB,
+                &trans_b as *const _ as *const _,
+                core::mem::size_of_val(&trans_b),
+            );
+            let _ = lt_result::set_matmul_desc_attribute(
+                desc,
+                lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_FAST_ACCUM,
+                &fast_acc as *const _ as *const _,
+                core::mem::size_of_val(&fast_acc),
+            );
+            let _ = lt_result::set_matmul_desc_attribute(
+                desc,
+                lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                &a_sc_dev as *const _ as *const _,
+                core::mem::size_of_val(&a_sc_dev),
+            );
+            let _ = lt_result::set_matmul_desc_attribute(
+                desc,
+                lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                &b_sc_dev as *const _ as *const _,
+                core::mem::size_of_val(&b_sc_dev),
+            );
+
+            let _bias_guard;
+            if let Some(bias) = bias_bf16 {
+                let (bp, bg) = bias.device_ptr(stream);
+                _bias_guard = Some(bg);
+                let ep = lt_sys::cublasLtEpilogue_t::CUBLASLT_EPILOGUE_BIAS;
+                let bp_ptr = bp as *const core::ffi::c_void;
+                let b_dtype = lt_sys::cudaDataType_t::CUDA_R_16BF;
+                let _ = lt_result::set_matmul_desc_attribute(
+                    desc,
+                    lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_EPILOGUE,
+                    &ep as *const _ as *const _,
+                    core::mem::size_of_val(&ep),
+                );
+                let _ = lt_result::set_matmul_desc_attribute(
+                    desc,
+                    lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+                    &bp_ptr as *const _ as *const _,
+                    core::mem::size_of_val(&bp_ptr),
+                );
+                let _ = lt_result::set_matmul_desc_attribute(
+                    desc,
+                    lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE,
+                    &b_dtype as *const _ as *const _,
+                    core::mem::size_of_val(&b_dtype),
+                );
+            }
+
+            // Column-major view: D[n, m] = A^T[n, k] @ B[k, m]
+            let a_layout = lt_result::create_matrix_layout(
+                lt_sys::cudaDataType_t::CUDA_R_8F_E4M3,
+                k as u64,
+                n as u64,
+                k as i64,
+            )
+            .map_err(|e| map_lt("a_layout", e))?;
+            let b_layout = lt_result::create_matrix_layout(
+                lt_sys::cudaDataType_t::CUDA_R_8F_E4M3,
+                k as u64,
+                m as u64,
+                k as i64,
+            )
+            .map_err(|e| map_lt("b_layout", e))?;
+            let d_layout = lt_result::create_matrix_layout(
+                lt_sys::cudaDataType_t::CUDA_R_16BF,
+                n as u64,
+                m as u64,
+                n as i64,
+            )
+            .map_err(|e| map_lt("d_layout", e))?;
+
+            let pref = lt_result::create_matmul_pref().map_err(|e| map_lt("create_pref", e))?;
+            let _ = lt_result::set_matmul_pref_attribute(
+                pref,
+                lt_sys::cublasLtMatmulPreferenceAttributes_t::CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                &ws_size as *const _ as *const _,
+                core::mem::size_of_val(&ws_size),
+            );
+
+            let heur = lt_result::get_matmul_algo_heuristic(
+                self.lt_handle,
+                desc,
+                a_layout,
+                b_layout,
+                d_layout,
+                d_layout,
+                pref,
+            );
+
+            let res = match heur {
+                Ok(h) => {
+                    let alpha: f32 = 1.0;
+                    let beta: f32 = 0.0;
+                    let st = lt_sys::cublasLtMatmul(
+                        self.lt_handle,
+                        desc,
+                        &alpha as *const _ as *const _,
+                        a_ptr as *const _,
+                        a_layout,
+                        b_ptr as *const _,
+                        b_layout,
+                        &beta as *const _ as *const _,
+                        d_ptr as *const _,
+                        d_layout,
+                        d_ptr as *mut _,
+                        d_layout,
+                        &h.algo,
+                        ws_ptr as *mut _,
+                        ws_size,
+                        stream.cu_stream() as lt_sys::cudaStream_t,
+                    );
+                    if st == lt_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                        Ok(())
+                    } else {
+                        Err(TensorError::CudaDriver(format!("cublasLtMatmul FP8 status={st:?}")))
+                    }
+                }
+                Err(e) => Err(map_lt("heuristic", e)),
+            };
+
+            let _ = lt_result::destroy_matmul_pref(pref);
+            let _ = lt_result::destroy_matrix_layout(a_layout);
+            let _ = lt_result::destroy_matrix_layout(b_layout);
+            let _ = lt_result::destroy_matrix_layout(d_layout);
+            let _ = lt_result::destroy_matmul_desc(desc);
+            res
+        }
     }
 
     /// Row-major FP32 GEMM via `CudaBlasLT`: `c[m, n] = a[m, k] @ b[k, n]`.
@@ -395,5 +596,59 @@ mod tests {
         }
         ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!("[ert-tensor CudaBlasLT BF16] 480x [50,720]x[2048,720]^T in CudaGraph: p50={:.2} ms", ms[10]);
+
+        // 5. Native Blackwell FP8 E4M3 vs BF16 GEMM benchmark (GR00T FFN [40,1536]x[6144,1536]^T x 128)
+        let (fm, fk, fn_) = (40usize, 1536usize, 6144usize);
+        let x_fp8 = rt.stream().alloc_zeros::<u8>(fm * fk).unwrap();
+        let w_fp8 = rt.stream().alloc_zeros::<u8>(fn_ * fk).unwrap();
+        let xs = rt.stream().clone_htod(&[1.0_f32]).unwrap();
+        let ws = rt.stream().clone_htod(&[1.0_f32]).unwrap();
+        let mut y_fp8 = rt.stream().alloc_zeros::<half::bf16>(fm * fn_).unwrap();
+        let x_bf2 = rt.stream().alloc_zeros::<half::bf16>(fm * fk).unwrap();
+        let w_bf2 = rt.stream().alloc_zeros::<half::bf16>(fn_ * fk).unwrap();
+
+        rt.linear_fp8_e4m3(&x_fp8, &xs, &w_fp8, &ws, None, &mut y_fp8, fm, fk, fn_)
+            .expect("linear_fp8_e4m3 warmup failed");
+        rt.linear_bf16(&x_bf2, &w_bf2, None, &mut y_fp8, fm, fk, fn_).unwrap();
+        rt.synchronize().unwrap();
+
+        let k_bf = GraphBucketKey { prefix_bucket: 801, action_horizon: fm, ode_steps: 128 };
+        let k_fp8 = GraphBucketKey { prefix_bucket: 802, action_horizon: fm, ode_steps: 128 };
+        pool.capture(k_bf, rt.stream(), |_| {
+            for _ in 0..128 {
+                rt.linear_bf16(&x_bf2, &w_bf2, None, &mut y_fp8, fm, fk, fn_)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        pool.capture(k_fp8, rt.stream(), |_| {
+            for _ in 0..128 {
+                rt.linear_fp8_e4m3(&x_fp8, &xs, &w_fp8, &ws, None, &mut y_fp8, fm, fk, fn_)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let bench_key = |k: GraphBucketKey| {
+            for _ in 0..5 {
+                pool.launch(&k).unwrap();
+            }
+            rt.synchronize().unwrap();
+            let mut ts = Vec::new();
+            for _ in 0..20 {
+                let t0 = std::time::Instant::now();
+                pool.launch(&k).unwrap();
+                rt.synchronize().unwrap();
+                ts.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            ts[10]
+        };
+        let bf_ms = bench_key(k_bf);
+        let fp8_ms = bench_key(k_fp8);
+        println!(
+            "[ert-tensor Blackwell GEMM 128x [40,1536]x[6144,1536]^T] BF16 p50={bf_ms:.2} ms | FP8-E4M3 p50={fp8_ms:.2} ms ({:.2}x speedup)",
+            bf_ms / fp8_ms
+        );
     }
 }

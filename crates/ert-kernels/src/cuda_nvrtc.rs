@@ -1230,6 +1230,229 @@ extern "C" __global__ void sdpa_flash_d48_shd_bf16_kernel(
     }
 }
 
+// IEEE FP8 E4M3 (1 sign, 4 exp bias 7, 3 mantissa, max=448.0; exp=15, m=0..6 are valid [256..448]).
+__device__ __forceinline__ unsigned char f32_to_fp8_e4m3_rn(float val) {
+    if (val > 448.0f) val = 448.0f;
+    if (val < -448.0f) val = -448.0f;
+    unsigned int bits = __float_as_uint(val);
+    unsigned int sign = (bits >> 24) & 0x80u;
+    int exp = (int)((bits >> 23) & 0xffu) - 127 + 7;
+    unsigned int mant = bits & 0x7fffffu;
+    if (exp <= 0) {
+        if (exp < -3) return (unsigned char)sign;
+        unsigned int m = (0x800000u | mant) >> (1 - exp);
+        unsigned int r = (m + 0x80000u) >> 20;
+        return (unsigned char)(sign | (r & 0x7fu));
+    }
+    if (exp > 15) {
+        return (unsigned char)(sign | 0x7eu);
+    }
+    unsigned int round_bit = (mant >> 19) & 1u;
+    unsigned int m3 = (mant >> 20) + round_bit;
+    if (m3 == 8u) { m3 = 0u; exp += 1; }
+    if (exp > 15 || (exp == 15 && m3 >= 7u)) return (unsigned char)(sign | 0x7eu);
+    return (unsigned char)(sign | ((unsigned int)exp << 3) | (m3 & 0x7u));
+}
+
+// Stage 1: Multi-CTA parallel abs-max reduction on BF16 -> `amax_buf[0]` (positive float bits are monotonic).
+extern "C" __global__ void amax_bf16_kernel(
+    const unsigned short* __restrict__ x,
+    int* __restrict__ amax_int,
+    int n
+) {
+    __shared__ float smem[32];
+    int tid = threadIdx.x;
+    int stride = gridDim.x * blockDim.x;
+    float local_max = 0.0f;
+    for (int idx = blockIdx.x * blockDim.x + tid; idx < n; idx += stride) {
+        float v = fabsf(bf16_to_f32_val(x[idx]));
+        if (v > local_max) local_max = v;
+    }
+    float bmax = block_reduce_max_fp32(local_max, smem);
+    if (tid == 0) {
+        atomicMax(amax_int, __float_as_int(bmax));
+    }
+}
+
+// Stage 2: Multi-CTA parallel BF16 -> FP8 E4M3 quantization using `amax_int[0]`, writing `out_scale[0]`
+// and resetting `amax_int[0] = 0` for the next call (zero extra cudaMemset!).
+extern "C" __global__ void quantize_bf16_to_fp8_e4m3_kernel(
+    const unsigned short* __restrict__ x,
+    const int* __restrict__ amax_int,
+    unsigned char* __restrict__ out_fp8,
+    float* __restrict__ out_scale,
+    int n
+) {
+    float amax = __int_as_float(amax_int[0]);
+    float scale = fmaxf(amax / 448.0f, 1e-6f);
+    float inv_scale = 1.0f / scale;
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        out_scale[0] = scale;
+    }
+    int stride = gridDim.x * blockDim.x;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < n; idx += stride) {
+        float v = bf16_to_f32_val(x[idx]) * inv_scale;
+        out_fp8[idx] = f32_to_fp8_e4m3_rn(v);
+    }
+}
+
+extern "C" __global__ void zero_i32_kernel(int* __restrict__ ptr) {
+    ptr[0] = 0;
+}
+
+// 1-launch static-scale BF16 -> FP8 E4M3 (zero atomics, zero amax pass).
+extern "C" __global__ void bf16_to_fp8_static_kernel(
+    const unsigned short* __restrict__ x,
+    unsigned char* __restrict__ out_fp8,
+    int n,
+    float inv_scale
+) {
+    int stride = gridDim.x * blockDim.x;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < n; idx += stride) {
+        out_fp8[idx] = f32_to_fp8_e4m3_rn(bf16_to_f32_val(x[idx]) * inv_scale);
+    }
+}
+
+// Fused FP32 LayerNorm (no affine) -> FP8 E4M3 directly (replaces 4 launches with 1 for GR00T N1.7!).
+extern "C" __global__ void layernorm_no_affine_f32_to_fp8_kernel(
+    const float* __restrict__ x,
+    unsigned char* __restrict__ out_fp8,
+    int hidden,
+    float eps,
+    float inv_scale
+) {
+    __shared__ float smem[32];
+    int row = blockIdx.x;
+    int base = row * hidden;
+    float local_sum = 0.0f;
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        local_sum += x[base + col];
+    }
+    float mean = block_reduce_sum_fp32(local_sum, smem) / (float)hidden;
+    float local_var = 0.0f;
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        float d = x[base + col] - mean;
+        local_var += d * d;
+    }
+    float inv_std = rsqrtf(block_reduce_sum_fp32(local_var, smem) / (float)hidden + eps);
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        float v = (x[base + col] - mean) * inv_std * inv_scale;
+        out_fp8[base + col] = f32_to_fp8_e4m3_rn(v);
+    }
+}
+
+// Fused BF16 GELU-tanh -> FP8 E4M3 directly (replaces 4 launches with 1 for GR00T N1.7 FFN!).
+extern "C" __global__ void gelu_bf16_to_fp8_kernel(
+    const unsigned short* __restrict__ x,
+    unsigned char* __restrict__ out_fp8,
+    int n,
+    float inv_scale
+) {
+    int stride = gridDim.x * blockDim.x;
+    const float k = 0.7978845608f;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < n; idx += stride) {
+        float v = bf16_to_f32_val(x[idx]);
+        float inner = k * (v + 0.044715f * v * v * v);
+        float g = 0.5f * v * (1.0f + tanhf(inner));
+        out_fp8[idx] = f32_to_fp8_e4m3_rn(g * inv_scale);
+    }
+}
+
+// Fused FP32 RMSNorm -> FP8 E4M3 directly (replaces 4 launches with 1 for SmolVLA!).
+extern "C" __global__ void rmsnorm_f32_to_fp8_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ gamma,
+    unsigned char* __restrict__ out_fp8,
+    int hidden,
+    float eps,
+    float inv_scale
+) {
+    __shared__ float smem[32];
+    int row = blockIdx.x;
+    int base = row * hidden;
+    float local_sq = 0.0f;
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        float v = x[base + col];
+        local_sq += v * v;
+    }
+    float inv_rms = rsqrtf(block_reduce_sum_fp32(local_sq, smem) / (float)hidden + eps);
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        float v = x[base + col] * inv_rms * gamma[col] * inv_scale;
+        out_fp8[base + col] = f32_to_fp8_e4m3_rn(v);
+    }
+}
+
+// Fused packed SwiGLU BF16 -> FP8 E4M3 directly (replaces 4 launches with 1 for SmolVLA FFN!).
+extern "C" __global__ void swiglu_packed_bf16_to_fp8_kernel(
+    const unsigned short* __restrict__ gate_up,
+    unsigned char* __restrict__ out_fp8,
+    int rows,
+    int ffn,
+    float inv_scale
+) {
+    int total = rows * ffn;
+    int stride = gridDim.x * blockDim.x;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        int r = idx / ffn;
+        int c = idx % ffn;
+        int base = r * (2 * ffn);
+        float g = bf16_to_f32_val(gate_up[base + c]);
+        float u = bf16_to_f32_val(gate_up[base + ffn + c]);
+        float silu = g / (1.0f + __expf(-g));
+        out_fp8[idx] = f32_to_fp8_e4m3_rn(silu * u * inv_scale);
+    }
+}
+
+// Fused FP32 AdaRMSNorm -> FP8 E4M3 directly (replaces 4 launches with 1 for pi0.5!).
+extern "C" __global__ void adarms_norm_f32_to_fp8_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ mod_3d,
+    unsigned char* __restrict__ out_fp8,
+    int hidden,
+    float eps,
+    float inv_scale
+) {
+    __shared__ float smem[32];
+    int row = blockIdx.x;
+    int base = row * hidden;
+    float local_sq = 0.0f;
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        float v = x[base + col];
+        local_sq += v * v;
+    }
+    float inv_rms = rsqrtf(block_reduce_sum_fp32(local_sq, smem) / (float)hidden + eps);
+    const float* scale = mod_3d;
+    const float* shift = mod_3d + hidden;
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        float normed = x[base + col] * inv_rms;
+        float v = (normed * (1.0f + scale[col]) + shift[col]) * inv_scale;
+        out_fp8[base + col] = f32_to_fp8_e4m3_rn(v);
+    }
+}
+
+// Fused packed GeGLU BF16 -> FP8 E4M3 directly (replaces 4 launches with 1 for pi0.5 FFN!).
+extern "C" __global__ void geglu_packed_bf16_to_fp8_kernel(
+    const unsigned short* __restrict__ gate_up,
+    unsigned char* __restrict__ out_fp8,
+    int rows,
+    int ffn,
+    float inv_scale
+) {
+    int total = rows * ffn;
+    int stride = gridDim.x * blockDim.x;
+    const float k = 0.7978845608f;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        int r = idx / ffn;
+        int c = idx % ffn;
+        int base = r * (2 * ffn);
+        float g = bf16_to_f32_val(gate_up[base + c]);
+        float u = bf16_to_f32_val(gate_up[base + ffn + c]);
+        float inner = k * (g + 0.044715f * g * g * g);
+        float gelu = 0.5f * g * (1.0f + tanhf(inner));
+        out_fp8[idx] = f32_to_fp8_e4m3_rn(gelu * u * inv_scale);
+    }
+}
+
 // Zero-transpose BF16-I/O FP32-acc 8-warp FlashAttention for head_dim == 64 (SmolVLA 16L Expert).
 extern "C" __global__ void sdpa_flash_d64_shd_bf16_kernel(
     const unsigned short* __restrict__ q,
@@ -1650,6 +1873,17 @@ pub struct CudaKernelContext {
     fn_qkv_split_rope_mqa_bf16: CudaFunction,
     fn_sdpa_flash_d48_shd_bf16: CudaFunction,
     fn_sdpa_flash_d64_shd_bf16: CudaFunction,
+    fn_amax_bf16: CudaFunction,
+    fn_quantize_bf16_to_fp8: CudaFunction,
+    fn_zero_i32: CudaFunction,
+    fn_bf16_to_fp8_static: CudaFunction,
+    fn_ln_no_affine_to_fp8: CudaFunction,
+    fn_gelu_bf16_to_fp8: CudaFunction,
+    fn_rmsnorm_to_fp8: CudaFunction,
+    fn_swiglu_packed_to_fp8: CudaFunction,
+    fn_adarms_to_fp8: CudaFunction,
+    fn_geglu_packed_to_fp8: CudaFunction,
+    amax_scratch_i32: CudaSlice<i32>,
     dummy_f32: CudaSlice<f32>,
 }
 
@@ -1709,6 +1943,19 @@ impl CudaKernelContext {
         let fn_qkv_split_rope_mqa_bf16 = load("qkv_split_rope_mqa_bf16_kernel")?;
         let fn_sdpa_flash_d48_shd_bf16 = load("sdpa_flash_d48_shd_bf16_kernel")?;
         let fn_sdpa_flash_d64_shd_bf16 = load("sdpa_flash_d64_shd_bf16_kernel")?;
+        let fn_amax_bf16 = load("amax_bf16_kernel")?;
+        let fn_quantize_bf16_to_fp8 = load("quantize_bf16_to_fp8_e4m3_kernel")?;
+        let fn_zero_i32 = load("zero_i32_kernel")?;
+        let fn_bf16_to_fp8_static = load("bf16_to_fp8_static_kernel")?;
+        let fn_ln_no_affine_to_fp8 = load("layernorm_no_affine_f32_to_fp8_kernel")?;
+        let fn_gelu_bf16_to_fp8 = load("gelu_bf16_to_fp8_kernel")?;
+        let fn_rmsnorm_to_fp8 = load("rmsnorm_f32_to_fp8_kernel")?;
+        let fn_swiglu_packed_to_fp8 = load("swiglu_packed_bf16_to_fp8_kernel")?;
+        let fn_adarms_to_fp8 = load("adarms_norm_f32_to_fp8_kernel")?;
+        let fn_geglu_packed_to_fp8 = load("geglu_packed_bf16_to_fp8_kernel")?;
+        let amax_scratch_i32 = stream
+            .alloc_zeros::<i32>(1)
+            .map_err(|e| format!("alloc amax_scratch_i32 failed: {e}"))?;
         let dummy_f32 = stream
             .alloc_zeros::<f32>(1)
             .map_err(|e| format!("alloc dummy_f32 failed: {e}"))?;
@@ -1755,6 +2002,17 @@ impl CudaKernelContext {
             fn_qkv_split_rope_mqa_bf16,
             fn_sdpa_flash_d48_shd_bf16,
             fn_sdpa_flash_d64_shd_bf16,
+            fn_amax_bf16,
+            fn_quantize_bf16_to_fp8,
+            fn_zero_i32,
+            fn_bf16_to_fp8_static,
+            fn_ln_no_affine_to_fp8,
+            fn_gelu_bf16_to_fp8,
+            fn_rmsnorm_to_fp8,
+            fn_swiglu_packed_to_fp8,
+            fn_adarms_to_fp8,
+            fn_geglu_packed_to_fp8,
+            amax_scratch_i32,
             dummy_f32,
         })
     }
@@ -2660,6 +2918,153 @@ impl CudaKernelContext {
             b.arg(&causal_i);
         }
         unsafe { b.launch(launch_cfg) }.map_err(|e| format!("launch sdpa_flash_d{head_dim}_shd_bf16 failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Multi-CTA parallel dynamic per-tensor BF16 -> FP8 E4M3 quantization (CudaGraph-capturable).
+    pub fn quantize_bf16_to_fp8_e4m3_cuda(
+        &self,
+        x_bf16: &CudaSlice<half::bf16>,
+        out_fp8: &mut CudaSlice<u8>,
+        out_scale: &mut CudaSlice<f32>,
+        n: usize,
+    ) -> Result<(), String> {
+        let n_i = n as i32;
+        let z_cfg = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (1, 1, 1), shared_mem_bytes: 0 };
+        let mut zb = self.stream.launch_builder(&self.fn_zero_i32);
+        zb.arg(&self.amax_scratch_i32);
+        unsafe { zb.launch(z_cfg) }.map_err(|e| format!("launch zero_i32 failed: {e}"))?;
+
+        let grid_amax = (n as u32).div_ceil(1024).clamp(1, 256);
+        let amax_cfg = LaunchConfig { grid_dim: (grid_amax, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut ab = self.stream.launch_builder(&self.fn_amax_bf16);
+        ab.arg(x_bf16).arg(&self.amax_scratch_i32).arg(&n_i);
+        unsafe { ab.launch(amax_cfg) }.map_err(|e| format!("launch amax_bf16 failed: {e}"))?;
+
+        let grid_q = (n as u32).div_ceil(256).clamp(1, 1024);
+        let q_cfg = LaunchConfig { grid_dim: (grid_q, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut qb = self.stream.launch_builder(&self.fn_quantize_bf16_to_fp8);
+        qb.arg(x_bf16).arg(&self.amax_scratch_i32).arg(out_fp8).arg(out_scale).arg(&n_i);
+        unsafe { qb.launch(q_cfg) }.map_err(|e| format!("launch quantize_bf16_to_fp8 failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn bf16_to_fp8_static_cuda(
+        &self,
+        x_bf16: &CudaSlice<half::bf16>,
+        out_fp8: &mut CudaSlice<u8>,
+        n: usize,
+        inv_scale: f32,
+    ) -> Result<(), String> {
+        let n_i = n as i32;
+        let grid = (n as u32).div_ceil(256).clamp(1, 1024);
+        let cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_bf16_to_fp8_static);
+        b.arg(x_bf16).arg(out_fp8).arg(&n_i).arg(&inv_scale);
+        unsafe { b.launch(cfg) }.map_err(|e| format!("launch bf16_to_fp8_static failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn layernorm_no_affine_f32_to_fp8_cuda(
+        &self,
+        x: &CudaSlice<f32>,
+        out_fp8: &mut CudaSlice<u8>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        inv_scale: f32,
+    ) -> Result<(), String> {
+        let h_i = hidden as i32;
+        let cfg = LaunchConfig { grid_dim: (rows as u32, 1, 1), block_dim: (NORM_BLOCK, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_ln_no_affine_to_fp8);
+        b.arg(x).arg(out_fp8).arg(&h_i).arg(&eps).arg(&inv_scale);
+        unsafe { b.launch(cfg) }.map_err(|e| format!("launch ln_no_affine_to_fp8 failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn gelu_bf16_to_fp8_cuda(
+        &self,
+        x: &CudaSlice<half::bf16>,
+        out_fp8: &mut CudaSlice<u8>,
+        n: usize,
+        inv_scale: f32,
+    ) -> Result<(), String> {
+        let n_i = n as i32;
+        let grid = (n as u32).div_ceil(256).clamp(1, 1024);
+        let cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_gelu_bf16_to_fp8);
+        b.arg(x).arg(out_fp8).arg(&n_i).arg(&inv_scale);
+        unsafe { b.launch(cfg) }.map_err(|e| format!("launch gelu_bf16_to_fp8 failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn rmsnorm_f32_to_fp8_cuda(
+        &self,
+        x: &CudaSlice<f32>,
+        gamma: &CudaSlice<f32>,
+        out_fp8: &mut CudaSlice<u8>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        inv_scale: f32,
+    ) -> Result<(), String> {
+        let h_i = hidden as i32;
+        let cfg = LaunchConfig { grid_dim: (rows as u32, 1, 1), block_dim: (NORM_BLOCK, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_rmsnorm_to_fp8);
+        b.arg(x).arg(gamma).arg(out_fp8).arg(&h_i).arg(&eps).arg(&inv_scale);
+        unsafe { b.launch(cfg) }.map_err(|e| format!("launch rmsnorm_f32_to_fp8 failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn swiglu_packed_bf16_to_fp8_cuda(
+        &self,
+        gate_up: &CudaSlice<half::bf16>,
+        out_fp8: &mut CudaSlice<u8>,
+        rows: usize,
+        ffn: usize,
+        inv_scale: f32,
+    ) -> Result<(), String> {
+        let (r_i, f_i) = (rows as i32, ffn as i32);
+        let grid = ((rows * ffn) as u32).div_ceil(256).clamp(1, 1024);
+        let cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_swiglu_packed_to_fp8);
+        b.arg(gate_up).arg(out_fp8).arg(&r_i).arg(&f_i).arg(&inv_scale);
+        unsafe { b.launch(cfg) }.map_err(|e| format!("launch swiglu_packed_to_fp8 failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn adarms_norm_f32_to_fp8_cuda(
+        &self,
+        x: &CudaSlice<f32>,
+        mod_3d: &CudaSlice<f32>,
+        out_fp8: &mut CudaSlice<u8>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        inv_scale: f32,
+    ) -> Result<(), String> {
+        let h_i = hidden as i32;
+        let cfg = LaunchConfig { grid_dim: (rows as u32, 1, 1), block_dim: (NORM_BLOCK, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_adarms_to_fp8);
+        b.arg(x).arg(mod_3d).arg(out_fp8).arg(&h_i).arg(&eps).arg(&inv_scale);
+        unsafe { b.launch(cfg) }.map_err(|e| format!("launch adarms_norm_f32_to_fp8 failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn geglu_packed_bf16_to_fp8_cuda(
+        &self,
+        gate_up: &CudaSlice<half::bf16>,
+        out_fp8: &mut CudaSlice<u8>,
+        rows: usize,
+        ffn: usize,
+        inv_scale: f32,
+    ) -> Result<(), String> {
+        let (r_i, f_i) = (rows as i32, ffn as i32);
+        let grid = ((rows * ffn) as u32).div_ceil(256).clamp(1, 1024);
+        let cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_geglu_packed_to_fp8);
+        b.arg(gate_up).arg(out_fp8).arg(&r_i).arg(&f_i).arg(&inv_scale);
+        unsafe { b.launch(cfg) }.map_err(|e| format!("launch geglu_packed_to_fp8 failed: {e}"))?;
         Ok(())
     }
 }

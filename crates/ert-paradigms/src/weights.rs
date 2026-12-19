@@ -41,6 +41,88 @@ pub struct TensorMeta {
     pub num_elems: usize,
 }
 
+/// Encodes an FP32 value to IEEE FP8 E4M3 (1 sign, 4 exp bias 7, 3 mantissa, max=448.0).
+pub fn f32_to_fp8_e4m3(val: f32) -> u8 {
+    let v = val.clamp(-448.0, 448.0);
+    let bits = v.to_bits();
+    let sign = ((bits >> 24) & 0x80) as u8;
+    let mut exp = ((bits >> 23) & 0xff) as i32 - 127 + 7;
+    let mant = bits & 0x7fffff;
+    if exp <= 0 {
+        if exp < -3 {
+            return sign;
+        }
+        let m = (0x800000u32 | mant) >> (1 - exp);
+        let r = (m + 0x80000u32) >> 20;
+        return sign | ((r & 0x7f) as u8);
+    }
+    if exp > 15 {
+        return sign | 0x7e;
+    }
+    let round_bit = (mant >> 19) & 1;
+    let mut m3 = (mant >> 20) + round_bit;
+    if m3 == 8 {
+        m3 = 0;
+        exp += 1;
+    }
+    if exp > 15 || (exp == 15 && m3 >= 7) {
+        return sign | 0x7e;
+    }
+    sign | (((exp as u8) << 3) | ((m3 & 0x7) as u8))
+}
+
+/// Quantizes an FP32 slice to per-tensor FP8 E4M3 `(bytes, scale)` where `orig ≈ fp8 * scale`.
+pub fn quantize_f32_to_fp8_e4m3(data: &[f32]) -> (Vec<u8>, f32) {
+    let amax = data.iter().fold(0.0_f32, |acc, &v| acc.max(v.abs()));
+    let scale = (amax / 448.0).max(1e-6);
+    let inv = 1.0 / scale;
+    let bytes: Vec<u8> = data.iter().map(|&v| f32_to_fp8_e4m3(v * inv)).collect();
+    (bytes, scale)
+}
+
+/// Quantized per-tensor FP8 E4M3 weight on GPU (`data: [out, in]` + scalar `scale: [1]`).
+#[cfg(feature = "cuda-nvrtc")]
+pub struct Fp8Weight {
+    pub data: cudarc::driver::CudaSlice<u8>,
+    pub scale: cudarc::driver::CudaSlice<f32>,
+}
+
+/// Precision-selectable GPU linear weight (BF16 or Blackwell FP8 E4M3).
+#[cfg(feature = "cuda-nvrtc")]
+pub enum LinearWeight {
+    Bf16(cudarc::driver::CudaSlice<bf16>),
+    Fp8(Fp8Weight),
+}
+
+#[cfg(feature = "cuda-nvrtc")]
+impl LinearWeight {
+    /// Executes `out_bf16[m, n] = x_bf16[m, k] @ W[n, k]^T (+ bias)` in BF16 or dynamically-quantized FP8 E4M3.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear(
+        &self,
+        rt: &ert_tensor::CudaRuntime,
+        kernels: &ert_kernels::CudaKernelContext,
+        x_bf16: &cudarc::driver::CudaSlice<bf16>,
+        x_fp8_scratch: &mut cudarc::driver::CudaSlice<u8>,
+        x_scale_scratch: &mut cudarc::driver::CudaSlice<f32>,
+        bias_bf16: Option<&cudarc::driver::CudaSlice<bf16>>,
+        out_bf16: &mut cudarc::driver::CudaSlice<bf16>,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<(), ert_tensor::TensorError> {
+        match self {
+            LinearWeight::Bf16(w) => rt.linear_bf16(x_bf16, w, bias_bf16, out_bf16, m, k, n),
+            LinearWeight::Fp8(w) => {
+                kernels
+                    .quantize_bf16_to_fp8_e4m3_cuda(x_bf16, x_fp8_scratch, x_scale_scratch, m * k)
+                    .map_err(ert_tensor::TensorError::CudaDriver)?;
+                rt.linear_fp8_e4m3(x_fp8_scratch, x_scale_scratch, &w.data, &w.scale, bias_bf16, out_bf16, m, k, n)
+            }
+        }
+    }
+}
+
 /// Owned `.safetensors` archive buffer (can be loaded from disk or in-memory bytes).
 pub struct SafetensorsArchive {
     bytes: Vec<u8>,
@@ -178,6 +260,30 @@ impl SafetensorsArchive {
             .clone_htod(&combined)
             .map_err(|e| WeightError::Device(format!("clone_htod_concat_bf16: {e}")))
     }
+
+    /// Quantizes one or more concatenated tensors along axis 0 into per-tensor FP8 E4M3 on GPU.
+    #[cfg(feature = "cuda-nvrtc")]
+    pub fn upload_concat_fp8_e4m3(
+        &self,
+        names: &[&str],
+        rt: &ert_tensor::CudaRuntime,
+    ) -> Result<Fp8Weight, WeightError> {
+        let mut combined = Vec::new();
+        for &name in names {
+            let (_, host_f32) = self.load_f32(name)?;
+            combined.extend(host_f32);
+        }
+        let (bytes, scale) = quantize_f32_to_fp8_e4m3(&combined);
+        let data = rt
+            .stream()
+            .clone_htod(&bytes)
+            .map_err(|e| WeightError::Device(format!("clone_htod_fp8: {e}")))?;
+        let scale_dev = rt
+            .stream()
+            .clone_htod(&[scale])
+            .map_err(|e| WeightError::Device(format!("clone_htod_fp8_scale: {e}")))?;
+        Ok(Fp8Weight { data, scale: scale_dev })
+    }
 }
 
 /// Multi-shard `.safetensors` directory archive (supports `GR00T-N1.7-3B`, `pi0.5`, `Motus 2.0`, `DreamZero`).
@@ -259,6 +365,30 @@ impl ShardedSafetensors {
         rt.stream()
             .clone_htod(&combined)
             .map_err(|e| WeightError::Device(format!("clone_htod_concat_bf16: {e}")))
+    }
+
+    /// Quantizes one or more concatenated tensors along axis 0 across shards into per-tensor FP8 E4M3 on GPU.
+    #[cfg(feature = "cuda-nvrtc")]
+    pub fn upload_concat_fp8_e4m3(
+        &self,
+        names: &[&str],
+        rt: &ert_tensor::CudaRuntime,
+    ) -> Result<Fp8Weight, WeightError> {
+        let mut combined = Vec::new();
+        for &name in names {
+            let (_, host_f32) = self.load_f32(name)?;
+            combined.extend(host_f32);
+        }
+        let (bytes, scale) = quantize_f32_to_fp8_e4m3(&combined);
+        let data = rt
+            .stream()
+            .clone_htod(&bytes)
+            .map_err(|e| WeightError::Device(format!("clone_htod_fp8: {e}")))?;
+        let scale_dev = rt
+            .stream()
+            .clone_htod(&[scale])
+            .map_err(|e| WeightError::Device(format!("clone_htod_fp8_scale: {e}")))?;
+        Ok(Fp8Weight { data, scale: scale_dev })
     }
 
     /// Extracts one embodiment slice `[emb_id, in_dim, out_dim]` from a `CategorySpecificLinear`

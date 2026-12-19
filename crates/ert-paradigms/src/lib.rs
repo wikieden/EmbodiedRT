@@ -142,7 +142,9 @@ mod tests {
 
         let archive = SafetensorsArchive::from_file(&path).expect("load smolvla model.safetensors failed");
         let (horizon, prefix_len, ode_steps) = (50, 64, 10);
-        let mut expert = SmolVlaExpertCuda::from_safetensors(&archive, &rt, horizon, prefix_len)
+        let use_fp8 = std::env::var("ERT_USE_FP8").map(|v| v == "1").unwrap_or(false);
+        let prec = if use_fp8 { "FP8-E4M3" } else { "BF16" };
+        let mut expert = SmolVlaExpertCuda::from_safetensors_with_precision(&archive, &rt, horizon, prefix_len, use_fp8)
             .expect("SmolVlaExpertCuda weight upload failed");
 
         let init_noise: Vec<f32> = (0..horizon * 32).map(|i| ((i as f32) * 0.01).sin()).collect();
@@ -186,7 +188,7 @@ mod tests {
         }
         ms_samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
-            "[REAL SmolVLA 16-Layer BF16 + CudaGraph] H={horizon}, prefix={prefix_len}, ode={ode_steps}: p50={:.2} ms, p99={:.2} ms, sample0={:.5}",
+            "[REAL SmolVLA 16-Layer {prec} + CudaGraph] H={horizon}, prefix={prefix_len}, ode={ode_steps}: p50={:.2} ms, p99={:.2} ms, sample0={:.5}",
             ms_samples[iters / 2],
             ms_samples[(iters * 99) / 100],
             out[0]
@@ -263,7 +265,9 @@ mod tests {
         let t_load = std::time::Instant::now();
         let archive = ShardedSafetensors::from_dir(&dir).expect("load GR00T-N1.7-3B sharded safetensors failed");
         let (emb_id, horizon, prefix_len, ode_steps) = (0usize, 40usize, 128usize, 4usize);
-        let mut dit = GrootN17DitCuda::from_sharded_dir(&archive, &rt, emb_id, horizon, prefix_len)
+        let use_fp8 = std::env::var("ERT_USE_FP8").map(|v| v == "1").unwrap_or(false);
+        let prec = if use_fp8 { "FP8-E4M3" } else { "BF16" };
+        let mut dit = GrootN17DitCuda::from_sharded_dir_with_precision(&archive, &rt, emb_id, horizon, prefix_len, use_fp8)
             .expect("GrootN17DitCuda init failed");
         let load_s = t_load.elapsed().as_secs_f64();
 
@@ -299,7 +303,7 @@ mod tests {
         }
         ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
-            "[REAL GR00T-N1.7-3B 32-Layer DiT BF16 + CudaGraph] load={:.2}s ({} tensors) | H={horizon}, D=132, prefix={prefix_len}, ode={ode_steps}: p50={:.2} ms, p99={:.2} ms, sample0={:.5}",
+            "[REAL GR00T-N1.7-3B 32-Layer DiT {prec} + CudaGraph] load={:.2}s ({} tensors) | H={horizon}, D=132, prefix={prefix_len}, ode={ode_steps}: p50={:.2} ms, p99={:.2} ms, sample0={:.5}",
             load_s,
             archive.num_tensors(),
             ms[iters / 2],
@@ -325,7 +329,9 @@ mod tests {
         let t_load = std::time::Instant::now();
         let archive = SafetensorsArchive::from_file(&path).expect("load pi05_base safetensors failed");
         let (horizon, prefix_len, ode_steps) = (50usize, 256usize, 10usize);
-        let mut expert = Pi05ExpertCuda::from_safetensors(&archive, &rt, horizon, prefix_len, ode_steps)
+        let use_fp8 = std::env::var("ERT_USE_FP8").map(|v| v == "1").unwrap_or(false);
+        let prec = if use_fp8 { "FP8-E4M3" } else { "BF16" };
+        let mut expert = Pi05ExpertCuda::from_safetensors_with_precision(&archive, &rt, horizon, prefix_len, ode_steps, use_fp8)
             .expect("Pi05ExpertCuda init failed");
         let load_s = t_load.elapsed().as_secs_f64();
 
@@ -371,7 +377,7 @@ mod tests {
         }
         ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
-            "[REAL pi0.5 18-Layer Gemma-300M Expert BF16 + CudaGraph] load={:.2}s | H={horizon}, D=32, prefix={prefix_len}, ode={ode_steps}: p50={:.2} ms, p99={:.2} ms, sample0={:.5}",
+            "[REAL pi0.5 18-Layer Gemma-300M Expert {prec} + CudaGraph] load={:.2}s | H={horizon}, D=32, prefix={prefix_len}, ode={ode_steps}: p50={:.2} ms, p99={:.2} ms, sample0={:.5}",
             load_s,
             ms[iters / 2],
             ms[(iters * 99) / 100],

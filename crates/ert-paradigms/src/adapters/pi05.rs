@@ -51,7 +51,7 @@ pub mod cuda_expert {
     use ert_kernels::CudaKernelContext;
     use ert_tensor::{CudaGraphPool, CudaRuntime, GraphBucketKey, TensorError};
 
-    use crate::weights::SafetensorsArchive;
+    use crate::weights::{LinearWeight, SafetensorsArchive};
 
     pub const LAYERS: usize = 18;
     pub const HIDDEN: usize = 1024;
@@ -101,10 +101,10 @@ pub mod cuda_expert {
     pub const QKV_DIM: usize = Q_DIM + 2 * KV_DIM; // 2560
 
     struct ExpertLayerWeights {
-        qkv_w: CudaSlice<half::bf16>,     // [2560, 1024] fused [q; k; v]
-        o_w: CudaSlice<half::bf16>,       // [1024, 2048]
-        gate_up_w: CudaSlice<half::bf16>, // [8192, 1024] fused [gate; up]
-        down_w: CudaSlice<half::bf16>,    // [1024, 4096]
+        qkv_w: LinearWeight,     // [2560, 1024] fused [q; k; v]
+        o_w: LinearWeight,       // [1024, 2048]
+        gate_up_w: LinearWeight, // [8192, 1024] fused [gate; up]
+        down_w: LinearWeight,    // [1024, 4096]
     }
 
     struct StepModulations {
@@ -146,12 +146,14 @@ pub mod cuda_expert {
         mlp_out: CudaSlice<half::bf16>,      // [H, 1024]
         vel_bf16: CudaSlice<half::bf16>,     // [H, 32]
         vel_f32: CudaSlice<f32>,             // [H, 32]
+        use_fp8: bool,
+        fp8_scratch: CudaSlice<u8>,          // [H * FFN]
+        fp8_scale_norm: CudaSlice<f32>,      // [1]
         graph_pool: CudaGraphPool,
     }
 
     impl Pi05ExpertCuda {
-        /// Loads all 18 real `gemma_expert` layers + `action_in/out_proj` + pre-folds `time_mlp`
-        /// and all 37 `AdaRMSNorm` linear projections for `ode_steps`.
+        /// Loads all 18 real `gemma_expert` layers in BF16 (default).
         pub fn from_safetensors(
             archive: &SafetensorsArchive,
             rt: &CudaRuntime,
@@ -159,9 +161,35 @@ pub mod cuda_expert {
             prefix_len: usize,
             ode_steps: usize,
         ) -> Result<Self, String> {
+            Self::from_safetensors_with_precision(archive, rt, horizon, prefix_len, ode_steps, false)
+        }
+
+        /// Loads all 18 real `gemma_expert` layers in BF16 or Blackwell FP8 E4M3 (`use_fp8 = true`),
+        /// keeping `action_in/out_proj`, `AdaRMSNorm`, `RoPE`, `Softmax`, and `GeGLU` in FP32/BF16.
+        pub fn from_safetensors_with_precision(
+            archive: &SafetensorsArchive,
+            rt: &CudaRuntime,
+            horizon: usize,
+            prefix_len: usize,
+            ode_steps: usize,
+            use_fp8: bool,
+        ) -> Result<Self, String> {
             let stream = rt.stream();
             let up_bf16 = |name: &str| -> Result<CudaSlice<half::bf16>, String> {
                 archive.upload_bf16(name, rt).map(|(_, d)| d).map_err(|e| format!("{e}"))
+            };
+            let up_lin = |names: &[&str]| -> Result<LinearWeight, String> {
+                if use_fp8 {
+                    archive
+                        .upload_concat_fp8_e4m3(names, rt)
+                        .map(LinearWeight::Fp8)
+                        .map_err(|e| format!("{e}"))
+                } else {
+                    archive
+                        .upload_concat_bf16(names, rt)
+                        .map(LinearWeight::Bf16)
+                        .map_err(|e| format!("{e}"))
+                }
             };
             let load_vec = |name: &str| -> Result<Vec<f32>, String> {
                 archive.load_f32(name).map(|(_, v)| v).map_err(|e| format!("{e}"))
@@ -197,13 +225,16 @@ pub mod cuda_expert {
                 let qk = format!("{p}.self_attn.q_proj.weight");
                 let kk = format!("{p}.self_attn.k_proj.weight");
                 let vk = format!("{p}.self_attn.v_proj.weight");
+                let ok = format!("{p}.self_attn.o_proj.weight");
                 let gk = format!("{p}.mlp.gate_proj.weight");
                 let uk = format!("{p}.mlp.up_proj.weight");
+                let dk = format!("{p}.mlp.down_proj.weight");
                 layers.push(ExpertLayerWeights {
-                    qkv_w: archive.upload_concat_bf16(&[&qk, &kk, &vk], rt).map_err(|e| format!("{e}"))?,
-                    o_w: up_bf16(&format!("{p}.self_attn.o_proj.weight"))?,
-                    gate_up_w: archive.upload_concat_bf16(&[&gk, &uk], rt).map_err(|e| format!("{e}"))?,
-                    down_w: up_bf16(&format!("{p}.mlp.down_proj.weight"))?,
+                    qkv_w: up_lin(&[&qk, &kk, &vk])?,
+                    o_w: up_lin(&[&ok])?,
+                    gate_up_w: up_lin(&[&gk, &uk])?,
+                    // Keep GeGLU down_proj in BF16 (protects Gemma outlier channels across 180 layers!).
+                    down_w: LinearWeight::Bf16(up_bf16(&dk)?),
                 });
                 in_norm_wb.push((
                     load_vec(&format!("{p}.input_layernorm.dense.weight"))?,
@@ -272,6 +303,9 @@ pub mod cuda_expert {
                 mlp_out: alloc_bf16(horizon * HIDDEN)?,
                 vel_bf16: alloc_bf16(horizon * ACTION_DIM)?,
                 vel_f32: alloc_f32(horizon * ACTION_DIM)?,
+                use_fp8,
+                fp8_scratch: stream.alloc_zeros::<u8>(horizon * FFN).map_err(|e| format!("alloc fp8: {e}"))?,
+                fp8_scale_norm: stream.clone_htod(&[64.0_f32 / 448.0]).map_err(|e| format!("htod sc: {e}"))?,
                 graph_pool: CudaGraphPool::new(),
             })
         }
@@ -335,10 +369,15 @@ pub mod cuda_expert {
                 let in_mod = &self.step_mods[step_idx].in_mods[l];
                 let post_mod = &self.step_mods[step_idx].post_mods[l];
 
-                kernels.adarms_norm_f32_to_bf16_cuda(&self.x, in_mod, &mut self.x_norm_bf16, h, HIDDEN, RMS_EPS).map_err(map_k)?;
-
-                // 1 fused QKV GEMM + 1 fused split/RoPE(Q,K)/transpose(V) launch!
-                rt.linear_bf16(&self.x_norm_bf16, &lw.qkv_w, None, &mut self.qkv_bf16, h, HIDDEN, QKV_DIM)?;
+                if self.use_fp8 {
+                    kernels.adarms_norm_f32_to_fp8_cuda(&self.x, in_mod, &mut self.fp8_scratch, h, HIDDEN, RMS_EPS, 7.0).map_err(map_k)?;
+                    let LinearWeight::Fp8(w) = &lw.qkv_w else { unreachable!() };
+                    rt.linear_fp8_e4m3(&self.fp8_scratch, &self.fp8_scale_norm, &w.data, &w.scale, None, &mut self.qkv_bf16, h, HIDDEN, QKV_DIM)?;
+                } else {
+                    kernels.adarms_norm_f32_to_bf16_cuda(&self.x, in_mod, &mut self.x_norm_bf16, h, HIDDEN, RMS_EPS).map_err(map_k)?;
+                    let LinearWeight::Bf16(w) = &lw.qkv_w else { unreachable!() };
+                    rt.linear_bf16(&self.x_norm_bf16, w, None, &mut self.qkv_bf16, h, HIDDEN, QKV_DIM)?;
+                }
                 kernels.qkv_split_rope_mqa_bf16_cuda(
                     &self.qkv_bf16,
                     &mut self.q_bf16,
@@ -361,14 +400,31 @@ pub mod cuda_expert {
                     1.0 / (HEAD_DIM as f32).sqrt(),
                 ).map_err(map_k)?;
                 rt.linear_bf16(&self.probs_bf16, &self.v_joint_t_bf16[l], None, &mut self.attn_bf16, m_q, seq_k, HEAD_DIM)?;
-                rt.linear_bf16(&self.attn_bf16, &lw.o_w, None, &mut self.o_bf16, h, Q_DIM, HIDDEN)?;
+                match &lw.o_w {
+                    LinearWeight::Bf16(w) => rt.linear_bf16(&self.attn_bf16, w, None, &mut self.o_bf16, h, Q_DIM, HIDDEN)?,
+                    LinearWeight::Fp8(w) => {
+                        kernels.bf16_to_fp8_static_cuda(&self.attn_bf16, &mut self.fp8_scratch, h * Q_DIM, 7.0).map_err(map_k)?;
+                        rt.linear_fp8_e4m3(&self.fp8_scratch, &self.fp8_scale_norm, &w.data, &w.scale, None, &mut self.o_bf16, h, Q_DIM, HIDDEN)?;
+                    }
+                }
                 kernels.gated_add_bf16_to_f32_inplace_cuda(&mut self.x, &self.o_bf16, in_mod, h, HIDDEN).map_err(map_k)?;
 
-                // 1 fused Gate+Up GEMM + packed GeGLU!
-                kernels.adarms_norm_f32_to_bf16_cuda(&self.x, post_mod, &mut self.x_norm_bf16, h, HIDDEN, RMS_EPS).map_err(map_k)?;
-                rt.linear_bf16(&self.x_norm_bf16, &lw.gate_up_w, None, &mut self.mlp_gate_up, h, HIDDEN, 2 * FFN)?;
-                kernels.geglu_packed_bf16_fp32acc_cuda(&self.mlp_gate_up, &mut self.mlp_act, h, FFN).map_err(map_k)?;
-                rt.linear_bf16(&self.mlp_act, &lw.down_w, None, &mut self.mlp_out, h, FFN, HIDDEN)?;
+                // 1 fused Gate+Up GEMM (FP8 or BF16) + packed GeGLU + BF16 down_proj (outlier-safe)!
+                match (&lw.gate_up_w, &lw.down_w) {
+                    (LinearWeight::Fp8(w1), LinearWeight::Bf16(w2)) => {
+                        kernels.adarms_norm_f32_to_fp8_cuda(&self.x, post_mod, &mut self.fp8_scratch, h, HIDDEN, RMS_EPS, 7.0).map_err(map_k)?;
+                        rt.linear_fp8_e4m3(&self.fp8_scratch, &self.fp8_scale_norm, &w1.data, &w1.scale, None, &mut self.mlp_gate_up, h, HIDDEN, 2 * FFN)?;
+                        kernels.geglu_packed_bf16_fp32acc_cuda(&self.mlp_gate_up, &mut self.mlp_act, h, FFN).map_err(map_k)?;
+                        rt.linear_bf16(&self.mlp_act, w2, None, &mut self.mlp_out, h, FFN, HIDDEN)?;
+                    }
+                    (LinearWeight::Bf16(w1), LinearWeight::Bf16(w2)) => {
+                        kernels.adarms_norm_f32_to_bf16_cuda(&self.x, post_mod, &mut self.x_norm_bf16, h, HIDDEN, RMS_EPS).map_err(map_k)?;
+                        rt.linear_bf16(&self.x_norm_bf16, w1, None, &mut self.mlp_gate_up, h, HIDDEN, 2 * FFN)?;
+                        kernels.geglu_packed_bf16_fp32acc_cuda(&self.mlp_gate_up, &mut self.mlp_act, h, FFN).map_err(map_k)?;
+                        rt.linear_bf16(&self.mlp_act, w2, None, &mut self.mlp_out, h, FFN, HIDDEN)?;
+                    }
+                    _ => unreachable!(),
+                }
                 kernels.gated_add_bf16_to_f32_inplace_cuda(&mut self.x, &self.mlp_out, post_mod, h, HIDDEN).map_err(map_k)?;
             }
 
