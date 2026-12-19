@@ -28,7 +28,8 @@
   - Full 450M End-to-End Image-to-Action (`480×640 u8` → SigLIP ViT 12L + Connector → SmolLM2 VLM 16L → Expert ODE 16L×10): **`p50 = 102.52 ms` / `p99 = 102.91 ms`** (`preproc = 0.09 ms`, `VLM = 3.97 ms`, `Expert ODE = 23.46 ms`).
 - [x] **M1.3c · P0 #2 NVIDIA `GR00T N1.7-3B` (`nvidia/GR00T-N1.7-3B`, 6.5 GB dual-shard) on `thor57`**:
   - 32-layer DiT Flow Action Head (`H=40, D=132, prefix=128, 4 ODE steps`, 16 frozen VLM cross-attention layers + `sdpa_flash_d48` + single `CudaGraph`): **`p50 = 44.61 ms` / `p99 = 53.68 ms`** (**1.13× faster** than PyTorch 2.11 BF16 Eager `50.22 ms`, ~69% SM110 Tensor Core GEMM bound in `nsys`), parity **`SNR = 57.06 dB`**, **`Cosine = 0.9999990`**.
-- [ ] **M1.3d · P0 #3 `π0.5` (`openpi` / `lerobot/pi0_base`, ~3B) on `thor57`**: PaliGemma VLM Frozen KV + 18-layer Joint-Attention Flow Action Expert in single `CudaGraph`, verified against PyTorch BF16 reference (`SNR > 30 dB`).
+- [x] **M1.3d · P0 #3 `π0.5` (`lerobot/pi05_base`, 18-Layer Gemma-300M Action Expert) on `thor57`**:
+  - 18-layer Joint-Attention Flow Action Expert (`H=50, D=32, prefix=256, 10 ODE steps`, compile-time constant-folded `AdaRMSNorm` + Tensor-Core MQA 8:1 attention + GeGLU + single `CudaGraph`): **`p50 = 56.13 ms` / `p99 = 60.40 ms`** (beats PyTorch 2.11 BF16 Eager `61.48 ms` / `64.55 ms`; `torch.compile` fails out-of-the-box on Jetson Thor `sm_110a`), parity **`SNR = 37.54 dB`**, **`Cosine = 0.9999132`**.
 - [ ] **M1.4 · `ert-py` (`pyo3 0.30` + `maturin 1.16`)**: Expose the 6-line Python API (releasing GIL on `infer`), export the shared train–infer preprocessing kernel, and run `embodiedrt audit` against PyTorch BF16 reference (`SNR > 30 dB`).
 
 ---

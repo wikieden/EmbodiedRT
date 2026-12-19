@@ -307,4 +307,75 @@ mod tests {
             out[0]
         );
     }
+
+    #[cfg(feature = "cuda-nvrtc")]
+    #[test]
+    fn cuda_pi05_real_18layer_expert_ode() {
+        let Ok(path) = std::env::var("PI05_SAFETENSORS") else {
+            return;
+        };
+        use crate::adapters::pi05::cuda_expert::{Pi05ExpertCuda, KV_DIM, LAYERS};
+        use ert_kernels::CudaKernelContext;
+        use ert_tensor::CudaRuntime;
+
+        let rt = CudaRuntime::new(0).expect("CUDA init failed");
+        let kernels = CudaKernelContext::with_context_and_stream(rt.context().clone(), rt.stream().clone())
+            .expect("NVRTC init failed");
+
+        let t_load = std::time::Instant::now();
+        let archive = SafetensorsArchive::from_file(&path).expect("load pi05_base safetensors failed");
+        let (horizon, prefix_len, ode_steps) = (50usize, 256usize, 10usize);
+        let mut expert = Pi05ExpertCuda::from_safetensors(&archive, &rt, horizon, prefix_len, ode_steps)
+            .expect("Pi05ExpertCuda init failed");
+        let load_s = t_load.elapsed().as_secs_f64();
+
+        // Deterministic frozen PaliGemma VLM KV prefix [prefix_len, 256] per layer
+        let mut pk = Vec::with_capacity(LAYERS);
+        let mut pv = Vec::with_capacity(LAYERS);
+        for l in 0..LAYERS {
+            let k_host: Vec<f32> = (0..prefix_len * KV_DIM)
+                .map(|i| (((i + l * 17) as f32) * 0.005).sin() * 0.25)
+                .collect();
+            let v_host: Vec<f32> = (0..prefix_len * KV_DIM)
+                .map(|i| (((i + l * 31) as f32) * 0.005).cos() * 0.25)
+                .collect();
+            pk.push(rt.stream().clone_htod(&k_host).unwrap());
+            pv.push(rt.stream().clone_htod(&v_host).unwrap());
+        }
+        expert
+            .load_frozen_vlm_kv(&rt, &kernels, &pk, &pv)
+            .expect("load_frozen_vlm_kv failed");
+
+        let gkey = expert
+            .capture_ode_graph(&rt, &kernels)
+            .expect("pi0.5 CudaGraph capture failed");
+
+        let init_noise: Vec<f32> = (0..horizon * 32).map(|i| ((i as f32) * 0.01).sin()).collect();
+        let out = expert
+            .replay_ode_graph(&rt, &gkey, &init_noise)
+            .expect("pi0.5 CudaGraph replay failed");
+        assert_eq!(out.len(), horizon * 32);
+        assert!(out.iter().all(|v| v.is_finite()), "pi0.5 output has NaN/Inf!");
+
+        if let Ok(dump_path) = std::env::var("PI05_DUMP_OUT") {
+            let bytes: Vec<u8> = out.iter().flat_map(|v| v.to_le_bytes()).collect();
+            std::fs::write(&dump_path, &bytes).expect("write PI05_DUMP_OUT failed");
+        }
+
+        let iters = 30;
+        let mut ms = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = std::time::Instant::now();
+            let _ = expert.replay_ode_graph(&rt, &gkey, &init_noise).unwrap();
+            ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "[REAL pi0.5 18-Layer Gemma-300M Expert BF16 + CudaGraph] load={:.2}s | H={horizon}, D=32, prefix={prefix_len}, ode={ode_steps}: p50={:.2} ms, p99={:.2} ms, sample0={:.5}",
+            load_s,
+            ms[iters / 2],
+            ms[(iters * 99) / 100],
+            out[0]
+        );
+    }
 }
