@@ -27,8 +27,15 @@ pub fn check_layer_parity(ref_act: &[f32], infer_act: &[f32], min_snr_db: f64) -
             max_diff = d;
         }
     }
-    let snr_db = 10.0 * ((sig + 1e-12) / (noise + 1e-12)).log10();
-    let cosine_sim = dot / ((sig + 1e-12).sqrt() * (norm_b + 1e-12).sqrt());
+    let (snr_db, cosine_sim) = if noise == 0.0 {
+        (f64::INFINITY, 1.0)
+    } else if sig == 0.0 || norm_b == 0.0 {
+        (f64::NEG_INFINITY, 0.0)
+    } else {
+        let snr = 10.0 * (sig / noise).log10();
+        let cos = dot / (sig.sqrt() * norm_b.sqrt());
+        (snr, cos)
+    };
     ParityReport {
         snr_db,
         cosine_sim,
@@ -55,5 +62,18 @@ mod tests {
         assert!(!check_layer_parity(&r, &bad, 30.0).passed);
         assert!(rl_mismatch_ratio(64, 0.015) > 2.6);
         assert!(rl_mismatch_ratio(64, 0.002) < 1.2);
+    }
+
+    #[test]
+    fn zero_signal_parity_boundary() {
+        let zeros = vec![0.0_f32; 8];
+        let exact = check_layer_parity(&zeros, &zeros, 30.0);
+        assert!(exact.passed);
+        assert!(exact.snr_db.is_infinite() && exact.snr_db.is_sign_positive());
+        assert_eq!(exact.cosine_sim, 1.0);
+
+        let drifted = vec![0.0_f32, 1e-3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let fail = check_layer_parity(&zeros, &drifted, 30.0);
+        assert!(!fail.passed);
     }
 }

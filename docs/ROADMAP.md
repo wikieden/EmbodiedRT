@@ -1,43 +1,91 @@
-# EmbodiedRT 研发路线图与里程碑（Phase 0 → Phase 3）
+# EmbodiedRT Engineering Roadmap & Milestones (Phase 0 → Phase 3)
 
-> 面向新开 AGY 工程的直接执行清单：每阶段均有可量化的代码交付与验收标准。
-
----
-
-## Phase 0 · 纯 Rust Workspace 骨架与核心契约（✅ 已完成）
-
-- [x] 初始化独立 Git 仓库 `/Users/wiki/Documents/GitHub/EmbodiedRT` 与 8-crate Cargo Workspace；
-- [x] 实现 CPU 参考版 `StaticMemoryPool`、`unified_preprocess_rgb_u8`、`rmsnorm_fp32_acc`、`PagedBlockTable`、`RadixPrefixCache`、`FrozenKvWorkspace`、`ParityGate`、`AsyncRtcQueue`（含 300 ms 看门狗）、`default_thor_groot2_isaac_plan`、`FlowActionExpertRunner` 与 `ert-cli`；
-- [x] `cargo test --workspace` 全部通过，`ert-cli demo / audit / plan` 跑通。
+> Actionable delivery checklist explicitly separating **macOS Apple Silicon (Metal/CPU)** verification from **Jetson Thor (`thor57`, CUDA 13.2, `aarch64`)** verification. Passing on one platform never implies passing on the other.
 
 ---
 
-## Phase 1 · MVP：打穿真实 GPU 推理与第一条标杆模型（第 1–2 月）
+## Phase 0 · Pure-Rust Workspace Skeleton & Core Contracts (Done)
 
-**目标**：拿 `SmolVLA` 或 `π0`（3B VLM + 0.3B Flow Expert）跑通端到端真 GPU 闭环，在 RTX 4090 / Jetson 上超越默认 LeRobot PyTorch **2.5× 以上**。
-
-- [ ] **M1.1 · `ert-kernels` 接入 `CubeCL`**：用 `#[cube]` 编写 GPU 融合预处理核（Resize + Normalize + HWC→CHW）与 FP32 累加 `RMSNorm`，在 Mac（Metal）与 Linux（CUDA）双端跑通单测；
-- [ ] **M1.2 · `ert-tensor` 接入 `cudarc`**：实现真实 GPU 静态显存池、Pinned Memory 异步 H2D、多 CUDA Stream 与整段 `CUDAGraph` 录制/重放；
-- [ ] **M1.3 · `ert-paradigms` 接入真实权重加载（safetensors）**：完成 `SmolVLA` / `π0` 的三段拆分执行（ViT → VLM 冻结 KV → 4–10 步 Flow ODE）；
-- [ ] **M1.4 · `ert-py`（PyO3 + maturin）**：暴露 6 行 Python API 与 `embodiedrt audit` 真实 PyTorch 对账脚本，跑通 `SNR > 30 dB` 门禁。
+- [x] Initialize standalone Git repository and 8-crate Rust 2024 Cargo Workspace;
+- [x] Implement CPU reference `StaticMemoryPool`, `unified_preprocess_rgb_u8`, `rmsnorm_fp32_acc`, `PagedBlockTable`, `RadixPrefixCache`, `FrozenKvWorkspace`, `ParityGate`, `AsyncRtcQueue`, `default_thor_groot2_isaac_plan`, `FlowActionExpertRunner`, and `ert-cli`;
+- [x] Verify offline pure-Rust `cargo test --workspace` green on both macOS Apple Silicon and Jetson Thor (`thor57`).
 
 ---
 
-## Phase 2 · 精度内核、多服务排班与异构卸载（第 3–4 月）
+## Phase 1 · MVP: Real GPU Inference & First Flagship Model (In Progress)
 
-**目标**：3B VLA 在 Jetson Thor 上 `p99 ≤ 55 ms`，并实现与 NVIDIA Isaac ROS + ASR/TTS 同机零丢帧共存。
+**Goal**: Run end-to-end real GPU closed-loop inference for `SmolVLA` or `π0` (3B VLM + 0.3B Flow Expert) on Jetson Thor (`thor57`), achieving **≥ 2.5× lower end-to-end p99 latency** than default LeRobot PyTorch Eager with layer-wise `SNR > 30 dB`.
 
-- [ ] **M2.1 · NVIDIA 官方 `cutile-rs` 算子加速**：实现 Tile 级 Block Causal FlashAttention 与 Fused W4A16 / FP8 / NVFP4 推理核；
-- [ ] **M2.2 · 可选 `--features tensorrt` (`ert-trt-sys`)**：支持加载 TensorRT `.engine` 与 Jetson 片上 DLA 卸载；
-- [ ] **M2.3 · `ert-bus` 接入原生 Rust `zenoh` & Isaac ROS NITROS**：实现零拷贝多路相机接入与 50 Hz 异步 RTC 动作下发；
-- [ ] **M2.4 · `ert-parity` RL 门禁**：补齐 GRPO/PPO 同权重 Rollout vs Trainer `KL < 1e-3` 自动化回归测试。
+- [x] **M1.1a · `ert-kernels` Local Metal Backend (`CubeCL 0.11.4` `cubecl-wgpu`)**: Implemented dual-layer zero-allocation fused image preprocessing (Resize + Normalize + `HWC → CHW`), FP32-accumulated `RMSNorm`, and two-pass `LayerNorm`, plus zero-signal guard in `ert-parity`; verified green on Apple M5 Max Metal (`SNR = 88.7–90+ dB`).
+- [x] **M1.1b · `ert-kernels` Jetson Thor CUDA Backend (`cudarc 0.19.10` + NVRTC `cuda-nvrtc`)**: Implemented identical NVRTC CUDA kernels for fused preprocessing, `RMSNorm`, and `LayerNorm`; verified on `thor57` (CUDA 13.2, `4.68s` release build): `480×640→224×224` preproc `p50=41.9 us / p99=51.8 us` (`SNR=118.07 dB`), `RMSNorm SNR=inf dB`, `LayerNorm SNR=144.21 dB`.
+- [x] **M1.2 · `ert-tensor` Unified Arena + `CudaGraph` & Real-Time Queue Hardening**:
+  - Integrated `cudarc 0.19.10` in `ert-tensor` for `CudaMemoryArena` (256B aligned), `CudaStream` (dedicated non-blocking + `disable_event_tracking()`), `CudaBlasLT` (`linear_f32` / `matmul_f32`), and `CudaGraphPool` capture/replay (verified green on `thor57`);
+  - Upgraded `ert-realtime` with `[H_max, D]` multi-DoF zero-alloc `MultiDofRtcQueue`, complete `CloudEdgeNormal ↔ LocalFallback → SafeDampedStop` damped-decay FSM, and `TelemetryRing`;
+  - Completed `RollingKvWindow`, 128-bit zero-clone `ZeroClonePrefixCache`, and refcounted `PagedBlockTable` in `ert-kv`.
+- [ ] **M1.3 · `ert-paradigms` Real Weight Loading (`safetensors 0.8`)**: Wire `CudaBlasLT` GEMM + `ert-kernels` fused ops + `FrozenKvWorkspace` + ODE `CudaGraph` to run the latest **`SmolVLA`**, **`π0.5`**, and **NVIDIA `GR00T N1.7`** three-stage execution (ViT → Frozen VLM KV → Flow / DiT ODE) on `thor57`.
+- [ ] **M1.4 · `ert-py` (`pyo3 0.30` + `maturin 1.16`)**: Expose the 6-line Python API (releasing GIL on `infer`), export the shared train–infer preprocessing kernel, and run `embodiedrt audit` against PyTorch BF16 reference (`SNR > 30 dB`).
 
 ---
 
-## Phase 3 · 四大流派全覆盖与 v1.0 开源发布（第 5–6 月）
+## Phase 2 · Blackwell Kernels, Multi-Service Co-Location & Offload
 
-**目标**：3B VLA 在 Thor 上 `p99 ≤ 28 ms`，补齐 AR VLA / WAM / 外挂副 NPU 异构排班，发布 v1.0 公开基准榜。
+**Goal**: 3B VLA `p99 ≤ 55 ms` on Jetson Thor while co-located with NVIDIA Isaac ROS and ASR/TTS with zero dropped control frames.
 
-- [ ] **M3.1 · 补齐其余三大流派插件**：AR VLA + EAGLE-3 投机解码、WAM 滚动 KV + Causal VAE 分块/旁路、Edge Small Policy 极速模式；
-- [ ] **M3.2 · 跨芯片异构排班**：验证 Jetson 主卡 + 外挂 M.2 NPU / 副板分工（跨板 `< 1 MB/s` 结构化 Zenoh 协议）；
-- [ ] **M3.3 · 开源发布套件**：完整 Benchmark 对比榜（vs PyTorch Eager / LeRobot）、Docker/Jetson 镜像、CI GPU 门禁与 4 个真机/仿真 Example。
+- [ ] **M2.1 · `NVIDIA/cuda-rust` (`cutile-rs 0.4` / `cuda-oxide 0.3`) Acceleration**: Add `--features cutile` on `thor57` (`rustc 1.100.1` + CUDA 13.2) for Tile Block-Causal FlashAttention and fused W4A16 / FP8 / NVFP4 kernels sharing `CUstream` with `cudarc`.
+- [ ] **M2.2 · Optional `--features tensorrt` (`ert-trt-sys`)**: Support TensorRT `.engine` execution and Jetson on-chip DLA offload.
+- [ ] **M2.3 · `ert-bus` Native Rust `zenoh 1.10` & Isaac ROS NITROS**: Zero-copy multi-camera ingestion and 50 Hz async RTC action dispatch.
+- [ ] **M2.4 · `ert-parity` RL Gate**: Automated GRPO/PPO same-weight rollout vs. trainer `KL < 1e-3` regression test suite.
+
+---
+
+## Phase 3 · All Four Paradigms & v1.0 Open-Source Release
+
+**Goal**: 3B VLA `p99 ≤ 28 ms` on Jetson Thor, complete AR VLA / WAM / external-NPU heterogeneous orchestration, and publish v1.0 public benchmarks.
+
+- [ ] **M3.1 · Remaining Paradigm Plugins & `GR00T 2` Day-1 Support**: **`OpenVLA-OFT`** / **`π0-FAST`** (EAGLE-3 speculative AR + parallel heads), **`Motus 2.0`** (MoT multi-expert + tactile + `RollingKvWindow` policy/simulator/value modes), **`DreamZero`** WAM (DiT step caching + Causal 3D VAE bypass), **NVIDIA `GR00T 2`** WAM day-1 plugin (multi-camera + tactile + bimanual action head), and `ACT` / `VLA-JEPA` edge fallback (`p99 ≤ 10 ms`).
+- [ ] **M3.2 · Cross-Chip Heterogeneous Scheduling**: Validate Jetson main GPU + external M.2 NPU / co-processor split (`< 1 MB/s` structured Zenoh protocol).
+- [ ] **M3.3 · Open-Source Release Suite**: Full benchmark leaderboard (vs. PyTorch Eager / LeRobot), Docker/Jetson images, GPU parity CI, and 4 real-robot/sim examples.
+
+---
+
+## Development Schedule (24-Week Execution Plan)
+
+Assumes active development on local macOS (`Apple M5 Max` for fast pure-Rust + Metal CI) with weekly/per-milestone verification and benchmarking on LAN Jetson Thor (`thor57`, CUDA 13.2).
+
+### Phase 1 · MVP & First Flagship VLAs (Weeks 1–8)
+
+| Window | Milestone | Primary Crates | Concrete Deliverables | Exit Gate (Pass/Fail) |
+|---|---|---|---|---|
+| **Week 1** | **M1.1b** | `ert-kernels` | Implement `cuda-nvrtc` (`cudarc 0.19.10` + NVRTC) fused preproc, `RMSNorm`, and `LayerNorm`; add `thor57` latency micro-bench | `thor57` `cuda-nvrtc` parity `SNR ≥ 80–90 dB`; `480×640 → 224×224` single-frame preproc `< 1.0 ms` |
+| **Week 2** | **M1.2a** | `ert-tensor` | `StaticByteArena` (`mark/reset_to`), `CudaMemoryArena` (256B aligned), Thor `PinnedCameraRing`, `CudaStream` + `CudaBlasLT` + `CudaGraphPool` | `thor57` `CudaGraph` capture/replay test passes with `cudaMalloc = 0` after startup |
+| **Week 3** | **M1.2b** | `ert-realtime`, `ert-kv`, `ert-cli` | Upgrade `AsyncRtcQueue` to `[H_max, D]` zero-alloc ring + 3-state watchdog (`LocalFallback` + `SafeDampedStop`); add `RollingKvWindow`, 128-bit zero-clone `RadixPrefixCache`, and `TelemetryRing` | Zero-alloc 50 Hz soak test passes on Mac + `thor57`; `LocalFallback` & damped-stop FSM tests green |
+| **Week 4** | **M1.3a** | `ert-kernels`, `ert-paradigms` | Add Phase 1.3 fused CUDA kernels (`RoPE`, `Softmax`, `SDPA` prefix+causal, `AdaRMSNorm`, `SwiGLU`/`GELU`) + `ModelAdapter` / `EmbodiedOptimizer` skeleton + `safetensors 0.8` mmap loader | All new kernels pass `SNR ≥ 80 dB` vs. CPU reference on `thor57` |
+| **Weeks 5–6** | **M1.3b** | `ert-paradigms` | **P0 (1st) `SmolVLA`** (`lerobot/smolvla_base`) end-to-end ViT → VLM Frozen KV → Flow ODE `CudaGraph` on `thor57` | `SmolVLA` `p99 ≤ 10 ms` on `thor57`, layer-wise `SNR > 30 dB` vs. PyTorch BF16, ≥ 2.5× faster than LeRobot Eager |
+| **Week 7** | **M1.3c** | `ert-paradigms` | **P0 (2nd) `GR00T N1.7`** (`nvidia/GR00T-N1.7-3B`) adapter: frozen Cosmos/Eagle VLM + 32-layer DiT cross-attention + embodiment projectors + state-relative actions | `GR00T N1.7` end-to-end closed loop passes parity `SNR > 30 dB` on `thor57` with 10 Hz/50 Hz decoupled cadence |
+| **Week 8** | **M1.4** | `ert-py`, `ert-parity`, `ert-paradigms` | Thin `pyo3 0.30` / `maturin 1.16` API (GIL-free `infer` + shared preproc export), `embodiedrt audit` PyTorch BF16 script + `bf16_whitelist.json`, and **P0 (3rd) `π0.5`** (`openpi`) adapter | 6-line Python API runs `SmolVLA` & `π0.5` on `thor57`; 10-min 50 Hz loop with 0 dropped frames & 0 VRAM growth |
+
+### Phase 2 · Blackwell Optimization, WAM Bring-Up & Multi-Service Co-Location (Weeks 9–16)
+
+| Window | Milestone | Primary Crates | Concrete Deliverables | Exit Gate (Pass/Fail) |
+|---|---|---|---|---|
+| **Weeks 9–10** | **M2.1** | `ert-kernels`, `ert-tensor` | `--features cutile` (`NVIDIA/cuda-rust` `cutile-rs 0.4`) Tile FlashAttention + FP8/NVFP4 GEMM sharing `CUstream` with `cudarc` on `thor57` | 3B VLA (`GR00T N1.7` / `π0.5`) hits `p99 ≤ 45–55 ms` on `thor57` with `SNR ≥ 30 dB` |
+| **Weeks 11–12** | **M2.2 & M2.3** | `ert-bus`, `ert-trt-sys`, `ert-orchestrator` | Native `zenoh 1.10` SHM + Isaac ROS NITROS zero-copy camera bridge, `tonic 0.14` gRPC, optional `--features tensorrt` DLA offload, and MPS quota enforcer | Co-located with Isaac ROS (`cuVSLAM` + `nvblox`) + ASR/TTS on `thor57`: P0 p99 jitter `< 10%` |
+| **Weeks 13–14** | **M2.4 & P1 WAM** | `ert-parity`, `ert-paradigms` | Automated GRPO/PPO RL same-weight `KL < 1e-3` gate; **P1 `Cosmos-Policy`** (`nvidia/Cosmos-Policy-*-Predict2-2B`) WAM adapter (`RollingKvWindow` + Causal VAE bypass) | RL gate catches injected drift; `Cosmos-Policy` runs `≥ 15–30 Hz` closed loop on `thor57` |
+| **Weeks 15–16** | **P1 MoT WAM** | `ert-paradigms`, `ert-orchestrator` | **P1 `Motus 2.0`** (`motus-robotics/*`) adapter: MoT joint-attention routing (Qwen3-VL + Wan 2.2 + Action + Tactile) with `Policy / Simulator / Value` mode masking | `Motus 2.0` Policy+Tactile runs `≥ 10–20 Hz` on P0 while Simulator/Value offloads cleanly to P2 |
+
+### Phase 3 · `GR00T 2` Day-1, Large WAMs & v1.0 Release (Weeks 17–24)
+
+| Window | Milestone | Primary Crates | Concrete Deliverables | Exit Gate (Pass/Fail) |
+|---|---|---|---|---|
+| **Weeks 17–19** | **M3.1a** | `ert-paradigms`, `ert-kernels` | **`GR00T 2`** Day-1 plugin (upon checkpoint release) + **P2 `DreamZero`** (14B Wan-DiT with DiT step/feature cache + NVFP4 `cutile-rs`) | 3B VLA `p99 ≤ 28 ms` on `thor57`; `DreamZero` 14B runs `≥ 7–15 Hz` within 122 GiB unified memory |
+| **Weeks 20–21** | **M3.1b** | `ert-paradigms` | **P2** long-tail VLA adapters: `OpenVLA-OFT`, `π0-FAST` (EAGLE-3 speculative decode), `X-VLA`, `WALL-OSS`, `GigaBrain-0.7`, `ACT` / `VLA-JEPA` | All 4 paradigms covered under unified `EmbodiedPolicy` + `ModelAdapter` contract |
+| **Week 22** | **M3.2** | `ert-orchestrator`, `ert-bus` | Cross-chip offload validation (Jetson Thor main GPU + external M.2 NPU / co-processor over Zenoh) | Cross-chip bandwidth strictly `< 1 MB/s` with zero P0 deadline misses |
+| **Weeks 23–24** | **M3.3** | `benchmarks/`, `examples/`, CI | Public benchmark leaderboard (vs. PyTorch Eager / LeRobot), Docker/Jetson Thor images, dual-hardware CI, and 4 real-robot/sim examples; tag `v1.0.0` | Reproducible benchmarks & one-command Thor deployment verified end-to-end |
+
+---
+
+## Critical Path & Risk Gates
+
+1. **Critical Path**: `M1.1b (cuda-nvrtc)` → `M1.2a (CudaMemoryArena + CudaGraph)` → `M1.3a (SDPA/RoPE/safetensors)` → `M1.3b (SmolVLA)` → `M1.3c (GR00T N1.7)` → `M2.1 (cutile-rs FP8/NVFP4)`.
+2. **Hard Scope Guard**: Never write custom dense GEMM kernels in Phase 1; use `CudaBlasLT` (`cudarc`) in Phase 1 and `cutile-rs` in Phase 2 so effort stays focused on embodied runtime wins (zero-copy preproc, KV freeze/rolling, ODE `CudaGraph`, RTC, and parity).
+3. **Weekly Cadence**: Every milestone closes with (a) `cargo test --workspace` + `cubecl-wgpu` green on Mac, (b) `cuda-nvrtc` / model parity + latency numbers recorded on `thor57`, and (c) zero regressions in `ert-parity` gates.

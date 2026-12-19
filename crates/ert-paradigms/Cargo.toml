@@ -4,6 +4,24 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+cuda-nvrtc = ["ert-tensor/cuda-nvrtc", "ert-kernels/cuda-nvrtc", "dep:cudarc"]
+cubecl-wgpu = ["ert-kernels/cubecl-wgpu"]
+
 [dependencies]
+ert-tensor = { path = "../ert-tensor" }
 ert-kernels = { path = "../ert-kernels" }
 ert-kv = { path = "../ert-kv" }
+safetensors = "0.8.0"
+half = "2.7.1"
+cudarc = { version = "0.19.10", optional = true, default-features = false, features = [
+    "std",
+    "driver",
+    "nvrtc",
+    "cublaslt",
+    "f16",
+    "fallback-dynamic-loading",
+    "cuda-version-from-build-system",
+    "fallback-latest",
+] }

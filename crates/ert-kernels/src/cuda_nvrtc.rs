@@ -1,0 +1,1185 @@
+//! Tier-1 NVIDIA / Jetson Thor CUDA kernels via `cudarc 0.19.10` + NVRTC.
+//! Zero LLVM, zero CMake, shares `CudaContext` & `CudaStream` with `ert-tensor` for `CudaGraph` capture.
+
+use std::sync::Arc;
+
+use cudarc::driver::{CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
+use cudarc::nvrtc::compile_ptx;
+
+use crate::preproc::PreprocessConfig;
+
+const NORM_BLOCK: u32 = 256;
+const PREPROC_BLOCK: u32 = 256;
+
+const CUDA_KERNEL_SRC: &str = r#"
+extern "C" __global__ void preprocess_rgb_u8_chw_kernel(
+    const unsigned char* __restrict__ raw_hwc,
+    float* __restrict__ out_chw,
+    int in_h,
+    int in_w,
+    int out_h,
+    int out_w,
+    float mean_r,
+    float mean_g,
+    float mean_b,
+    float std_r,
+    float std_g,
+    float std_b
+) {
+    int total = out_h * out_w;
+    int stride = gridDim.x * blockDim.x;
+    float scale_y = (float)in_h / (float)out_h;
+    float scale_x = (float)in_w / (float)out_w;
+    float max_y = (float)(in_h - 1);
+    float max_x = (float)(in_w - 1);
+    int last_y = in_h - 1;
+    int last_x = in_w - 1;
+
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        int oy = idx / out_w;
+        int ox = idx % out_w;
+
+        float raw_sy = ((float)oy + 0.5f) * scale_y - 0.5f;
+        float src_y = fminf(fmaxf(raw_sy, 0.0f), max_y);
+        float y0_f = floorf(src_y);
+        int y0 = (int)y0_f;
+        int y1 = (y0 + 1 < last_y) ? (y0 + 1) : last_y;
+        float wy = src_y - y0_f;
+
+        float raw_sx = ((float)ox + 0.5f) * scale_x - 0.5f;
+        float src_x = fminf(fmaxf(raw_sx, 0.0f), max_x);
+        float x0_f = floorf(src_x);
+        int x0 = (int)x0_f;
+        int x1 = (x0 + 1 < last_x) ? (x0 + 1) : last_x;
+        float wx = src_x - x0_f;
+
+        int i00 = (y0 * in_w + x0) * 3;
+        int i01 = (y0 * in_w + x1) * 3;
+        int i10 = (y1 * in_w + x0) * 3;
+        int i11 = (y1 * in_w + x1) * 3;
+
+        float w00 = (1.0f - wy) * (1.0f - wx);
+        float w01 = (1.0f - wy) * wx;
+        float w10 = wy * (1.0f - wx);
+        float w11 = wy * wx;
+
+        float r = w00 * (float)raw_hwc[i00]
+                + w01 * (float)raw_hwc[i01]
+                + w10 * (float)raw_hwc[i10]
+                + w11 * (float)raw_hwc[i11];
+        float g = w00 * (float)raw_hwc[i00 + 1]
+                + w01 * (float)raw_hwc[i01 + 1]
+                + w10 * (float)raw_hwc[i10 + 1]
+                + w11 * (float)raw_hwc[i11 + 1];
+        float b = w00 * (float)raw_hwc[i00 + 2]
+                + w01 * (float)raw_hwc[i01 + 2]
+                + w10 * (float)raw_hwc[i10 + 2]
+                + w11 * (float)raw_hwc[i11 + 2];
+
+        out_chw[idx] = (r / 255.0f - mean_r) / std_r;
+        out_chw[total + idx] = (g / 255.0f - mean_g) / std_g;
+        out_chw[2 * total + idx] = (b / 255.0f - mean_b) / std_b;
+    }
+}
+
+__device__ __forceinline__ float block_reduce_sum_fp32(float val, float* smem) {
+    int tid = threadIdx.x;
+    // Warp-level tree reduction in FP32.
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val += __shfl_down_sync(0xffffffff, val, offset);
+    }
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    if (lane == 0) {
+        smem[warp] = val;
+    }
+    __syncthreads();
+
+    // First warp reduces partial warp sums (blockDim.x == 256 -> 8 warps).
+    float total = 0.0f;
+    if (warp == 0) {
+        total = (lane < (blockDim.x >> 5)) ? smem[lane] : 0.0f;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            total += __shfl_down_sync(0xffffffff, total, offset);
+        }
+        if (lane == 0) {
+            smem[0] = total;
+        }
+    }
+    __syncthreads();
+    return smem[0];
+}
+
+extern "C" __global__ void rmsnorm_fp32_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ gamma,
+    float* __restrict__ out,
+    int hidden,
+    float eps,
+    int has_gamma
+) {
+    __shared__ float smem[32];
+    int row = blockIdx.x;
+    int base = row * hidden;
+
+    float local_sq = 0.0f;
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        float v = x[base + col];
+        local_sq += v * v;
+    }
+    float sum_sq = block_reduce_sum_fp32(local_sq, smem);
+    float inv_rms = rsqrtf(sum_sq / (float)hidden + eps);
+
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        float y = x[base + col] * inv_rms;
+        if (has_gamma != 0) {
+            y *= gamma[col];
+        }
+        out[base + col] = y;
+    }
+}
+
+extern "C" __global__ void layernorm_fp32_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ gamma,
+    const float* __restrict__ beta,
+    float* __restrict__ out,
+    int hidden,
+    float eps,
+    int has_gamma,
+    int has_beta
+) {
+    __shared__ float smem[32];
+    int row = blockIdx.x;
+    int base = row * hidden;
+
+    // Pass 1: FP32 mean.
+    float local_sum = 0.0f;
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        local_sum += x[base + col];
+    }
+    float mean = block_reduce_sum_fp32(local_sum, smem) / (float)hidden;
+
+    // Pass 2: FP32 centered variance (avoids catastrophic cancellation).
+    float local_var = 0.0f;
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        float d = x[base + col] - mean;
+        local_var += d * d;
+    }
+    float var = block_reduce_sum_fp32(local_var, smem) / (float)hidden;
+    float inv_std = rsqrtf(var + eps);
+
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        float y = (x[base + col] - mean) * inv_std;
+        if (has_gamma != 0) {
+            y *= gamma[col];
+        }
+        if (has_beta != 0) {
+            y += beta[col];
+        }
+        out[base + col] = y;
+    }
+}
+
+extern "C" __global__ void ada_rmsnorm_fp32_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ scale,
+    const float* __restrict__ shift,
+    float* __restrict__ out,
+    int hidden,
+    float eps
+) {
+    __shared__ float smem[32];
+    int row = blockIdx.x;
+    int base = row * hidden;
+
+    float local_sq = 0.0f;
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        float v = x[base + col];
+        local_sq += v * v;
+    }
+    float sum_sq = block_reduce_sum_fp32(local_sq, smem);
+    float inv_rms = rsqrtf(sum_sq / (float)hidden + eps);
+
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        out[base + col] = (x[base + col] * inv_rms) * (1.0f + scale[col]) + shift[col];
+    }
+}
+
+extern "C" __global__ void rope_fp32_inplace_kernel(
+    float* __restrict__ x,
+    int seq_len,
+    int num_heads,
+    int head_dim,
+    int pos_offset,
+    float theta_base
+) {
+    int half = head_dim >> 1;
+    int total = seq_len * num_heads * half;
+    int stride = gridDim.x * blockDim.x;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        int i = idx % half;
+        int tmp = idx / half;
+        int h = tmp % num_heads;
+        int s = tmp / num_heads;
+        int base = (s * num_heads + h) * head_dim;
+
+        float exponent = -2.0f * (float)i / (float)head_dim;
+        float angle = (float)(pos_offset + s) * powf(theta_base, exponent);
+        float sin_v, cos_v;
+        sincosf(angle, &sin_v, &cos_v);
+
+        float x0 = x[base + i];
+        float x1 = x[base + half + i];
+        x[base + i] = x0 * cos_v - x1 * sin_v;
+        x[base + half + i] = x1 * cos_v + x0 * sin_v;
+    }
+}
+
+__device__ __forceinline__ float block_reduce_max_fp32(float val, float* smem) {
+    int tid = threadIdx.x;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val = fmaxf(val, __shfl_down_sync(0xffffffff, val, offset));
+    }
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    if (lane == 0) {
+        smem[warp] = val;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float m = (lane < (blockDim.x >> 5)) ? smem[lane] : -3.402823466e38f;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            m = fmaxf(m, __shfl_down_sync(0xffffffff, m, offset));
+        }
+        if (lane == 0) {
+            smem[0] = m;
+        }
+    }
+    __syncthreads();
+    return smem[0];
+}
+
+extern "C" __global__ void softmax_fp32_kernel(
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int cols
+) {
+    __shared__ float smem[32];
+    int row = blockIdx.x;
+    int base = row * cols;
+
+    float local_max = -3.402823466e38f;
+    for (int col = threadIdx.x; col < cols; col += blockDim.x) {
+        local_max = fmaxf(local_max, x[base + col]);
+    }
+    float row_max = block_reduce_max_fp32(local_max, smem);
+
+    float local_sum = 0.0f;
+    for (int col = threadIdx.x; col < cols; col += blockDim.x) {
+        float e = expf(x[base + col] - row_max);
+        out[base + col] = e;
+        local_sum += e;
+    }
+    float row_sum = block_reduce_sum_fp32(local_sum, smem);
+    float inv_sum = 1.0f / row_sum;
+
+    for (int col = threadIdx.x; col < cols; col += blockDim.x) {
+        out[base + col] *= inv_sum;
+    }
+}
+
+extern "C" __global__ void swiglu_fp32_kernel(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    float* __restrict__ out,
+    int n
+) {
+    int stride = gridDim.x * blockDim.x;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < n; idx += stride) {
+        float g = gate[idx];
+        float silu = g / (1.0f + expf(-g));
+        out[idx] = silu * up[idx];
+    }
+}
+
+extern "C" __global__ void gelu_tanh_fp32_kernel(
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int n
+) {
+    int stride = gridDim.x * blockDim.x;
+    const float k = 0.7978845608f;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < n; idx += stride) {
+        float v = x[idx];
+        float inner = k * (v + 0.044715f * v * v * v);
+        out[idx] = 0.5f * v * (1.0f + tanhf(inner));
+    }
+}
+
+// One warp (blockDim.x == 32) per (head, query_pos): ZERO __syncthreads(), ZERO shared memory,
+// 100% register Q/acc + warp-shuffle dot-product reduction (supports head_dim <= 256).
+extern "C" __global__ void sdpa_fp32_kernel(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    float* __restrict__ out,
+    int num_heads,
+    int num_kv_heads,
+    int seq_q,
+    int seq_k,
+    int head_dim,
+    int prefix_len,
+    int is_causal
+) {
+    int idx = blockIdx.x;
+    int total = num_heads * seq_q;
+    if (idx >= total) return;
+
+    int h = idx / seq_q;
+    int qi = idx % seq_q;
+    int group_size = num_heads / num_kv_heads;
+    int kvh = h / group_size;
+    int q_offset = (seq_k > seq_q) ? (seq_k - seq_q) : 0;
+    int q_pos = q_offset + qi;
+
+    int lane = threadIdx.x;
+    int q_base = idx * head_dim;
+    float scale = rsqrtf((float)head_dim);
+
+    // Zero-spill pure-register fast path for head_dim == 64 (SmolVLA / GR00T N1.7 / pi0.5).
+    if (head_dim == 64) {
+        float q0 = __ldg(&q[q_base + lane]);
+        float q1 = __ldg(&q[q_base + lane + 32]);
+        float a0 = 0.0f;
+        float a1 = 0.0f;
+        float max_score = -3.402823466e38f;
+        float sum_exp = 0.0f;
+        int k_limit = (is_causal != 0) ? ((q_pos + 1 > prefix_len ? q_pos + 1 : prefix_len)) : seq_k;
+        if (k_limit > seq_k) k_limit = seq_k;
+
+        for (int ki = 0; ki < k_limit; ++ki) {
+            int k_base = (kvh * seq_k + ki) * 64;
+            float dot = q0 * __ldg(&k[k_base + lane]) + q1 * __ldg(&k[k_base + lane + 32]);
+            dot += __shfl_xor_sync(0xffffffff, dot, 16);
+            dot += __shfl_xor_sync(0xffffffff, dot, 8);
+            dot += __shfl_xor_sync(0xffffffff, dot, 4);
+            dot += __shfl_xor_sync(0xffffffff, dot, 2);
+            dot += __shfl_xor_sync(0xffffffff, dot, 1);
+            float score = dot * scale;
+
+            float v0 = __ldg(&v[k_base + lane]);
+            float v1 = __ldg(&v[k_base + lane + 32]);
+            if (score > max_score) {
+                float rescale = (max_score > -1e30f) ? __expf(max_score - score) : 0.0f;
+                sum_exp = sum_exp * rescale + 1.0f;
+                a0 = a0 * rescale + v0;
+                a1 = a1 * rescale + v1;
+                max_score = score;
+            } else {
+                float w = __expf(score - max_score);
+                sum_exp += w;
+                a0 += w * v0;
+                a1 += w * v1;
+            }
+        }
+        float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+        out[q_base + lane] = a0 * inv_sum;
+        out[q_base + lane + 32] = a1 * inv_sum;
+        return;
+    }
+
+    // Generic fallback for other head_dim <= 256.
+    float q_reg[8];
+    float acc_reg[8];
+    int n_reg = 0;
+    for (int d = lane; d < head_dim; d += 32) {
+        q_reg[n_reg] = q[q_base + d];
+        acc_reg[n_reg] = 0.0f;
+        n_reg++;
+    }
+
+    float max_score = -3.402823466e38f;
+    float sum_exp = 0.0f;
+
+    for (int ki = 0; ki < seq_k; ++ki) {
+        if (is_causal != 0 && ki >= prefix_len && ki > q_pos) {
+            continue;
+        }
+        int k_base = (kvh * seq_k + ki) * head_dim;
+        float dot = 0.0f;
+        int r = 0;
+        for (int d = lane; d < head_dim; d += 32) {
+            dot += q_reg[r] * k[k_base + d];
+            r++;
+        }
+        // Full-warp butterfly reduction: every lane gets exact dot without __syncthreads()!
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            dot += __shfl_xor_sync(0xffffffff, dot, offset);
+        }
+        float score = dot * scale;
+
+        if (score > max_score) {
+            float rescale = (max_score > -1e30f) ? expf(max_score - score) : 0.0f;
+            sum_exp = sum_exp * rescale + 1.0f;
+            int r2 = 0;
+            for (int d = lane; d < head_dim; d += 32) {
+                acc_reg[r2] = acc_reg[r2] * rescale + v[k_base + d];
+                r2++;
+            }
+            max_score = score;
+        } else {
+            float w = expf(score - max_score);
+            sum_exp += w;
+            int r2 = 0;
+            for (int d = lane; d < head_dim; d += 32) {
+                acc_reg[r2] += w * v[k_base + d];
+                r2++;
+            }
+        }
+    }
+
+    float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+    int r3 = 0;
+    for (int d = lane; d < head_dim; d += 32) {
+        out[q_base + d] = acc_reg[r3] * inv_sum;
+        r3++;
+    }
+}
+
+extern "C" __global__ void add_inplace_fp32_kernel(
+    float* __restrict__ a,
+    const float* __restrict__ b,
+    float scale,
+    int n
+) {
+    int stride = gridDim.x * blockDim.x;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < n; idx += stride) {
+        a[idx] += scale * b[idx];
+    }
+}
+
+extern "C" __global__ void transpose_shd_to_hsd_kernel(
+    const float* __restrict__ inp,
+    float* __restrict__ out,
+    int seq_len,
+    int num_heads,
+    int head_dim
+) {
+    int total = seq_len * num_heads * head_dim;
+    int stride = gridDim.x * blockDim.x;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        int d = idx % head_dim;
+        int tmp = idx / head_dim;
+        int h = tmp % num_heads;
+        int s = tmp / num_heads;
+        out[(h * seq_len + s) * head_dim + d] = inp[idx];
+    }
+}
+
+extern "C" __global__ void transpose_hsd_to_shd_kernel(
+    const float* __restrict__ inp,
+    float* __restrict__ out,
+    int seq_len,
+    int num_heads,
+    int head_dim
+) {
+    int total = seq_len * num_heads * head_dim;
+    int stride = gridDim.x * blockDim.x;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        int d = idx % head_dim;
+        int tmp = idx / head_dim;
+        int s = tmp % seq_len;
+        int h = tmp / seq_len;
+        out[(s * num_heads + h) * head_dim + d] = inp[idx];
+    }
+}
+
+extern "C" __global__ void f32_to_bf16_kernel(
+    const float* __restrict__ inp,
+    unsigned short* __restrict__ out,
+    int n
+) {
+    int stride = gridDim.x * blockDim.x;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < n; idx += stride) {
+        unsigned int bits = __float_as_uint(inp[idx]);
+        unsigned int lsb = (bits >> 16) & 1u;
+        unsigned int rounded = bits + 0x7FFFu + lsb;
+        out[idx] = (unsigned short)(rounded >> 16);
+    }
+}
+
+extern "C" __global__ void bf16_to_f32_kernel(
+    const unsigned short* __restrict__ inp,
+    float* __restrict__ out,
+    int n
+) {
+    int stride = gridDim.x * blockDim.x;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < n; idx += stride) {
+        unsigned int bits = ((unsigned int)inp[idx]) << 16;
+        out[idx] = __uint_as_float(bits);
+    }
+}
+
+__device__ __forceinline__ unsigned short f32_to_bf16_rn(float v) {
+    unsigned int bits = __float_as_uint(v);
+    unsigned int lsb = (bits >> 16) & 1u;
+    return (unsigned short)((bits + 0x7FFFu + lsb) >> 16);
+}
+
+__device__ __forceinline__ float bf16_to_f32_val(unsigned short h) {
+    return __uint_as_float(((unsigned int)h) << 16);
+}
+
+// Fused RMSNorm (FP32 accumulation) -> BF16 output (eliminates separate f32_to_bf16 pass).
+extern "C" __global__ void rmsnorm_f32_to_bf16_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ gamma,
+    unsigned short* __restrict__ out_bf16,
+    int hidden,
+    float eps
+) {
+    __shared__ float smem[32];
+    int row = blockIdx.x;
+    int base = row * hidden;
+
+    float local_sq = 0.0f;
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        float v = x[base + col];
+        local_sq += v * v;
+    }
+    float sum_sq = block_reduce_sum_fp32(local_sq, smem);
+    float inv_rms = rsqrtf(sum_sq / (float)hidden + eps);
+
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        float y = x[base + col] * inv_rms * gamma[col];
+        out_bf16[base + col] = f32_to_bf16_rn(y);
+    }
+}
+
+// Fused SwiGLU with BF16 inputs/output and FP32 internal math (eliminates 3 cast kernels).
+extern "C" __global__ void swiglu_bf16_fp32acc_kernel(
+    const unsigned short* __restrict__ gate,
+    const unsigned short* __restrict__ up,
+    unsigned short* __restrict__ out,
+    int n
+) {
+    int stride = gridDim.x * blockDim.x;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < n; idx += stride) {
+        float g = bf16_to_f32_val(gate[idx]);
+        float u = bf16_to_f32_val(up[idx]);
+        float silu = g / (1.0f + expf(-g));
+        out[idx] = f32_to_bf16_rn(silu * u);
+    }
+}
+
+// Fused residual add: FP32 a[i] += bf16_to_f32(b[i]) (eliminates bf16_to_f32 after o_proj/down_proj).
+extern "C" __global__ void add_bf16_to_f32_inplace_kernel(
+    float* __restrict__ a,
+    const unsigned short* __restrict__ b,
+    int n
+) {
+    int stride = gridDim.x * blockDim.x;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < n; idx += stride) {
+        a[idx] += bf16_to_f32_val(b[idx]);
+    }
+}
+
+// Fused transpose [H, S, D] FP32 -> [S, H, D] BF16 for o_proj input.
+extern "C" __global__ void transpose_hsd_f32_to_shd_bf16_kernel(
+    const float* __restrict__ inp,
+    unsigned short* __restrict__ out_bf16,
+    int seq_len,
+    int num_heads,
+    int head_dim
+) {
+    int total = seq_len * num_heads * head_dim;
+    int stride = gridDim.x * blockDim.x;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        int d = idx % head_dim;
+        int tmp = idx / head_dim;
+        int s = tmp % seq_len;
+        int h = tmp / seq_len;
+        out_bf16[(s * num_heads + h) * head_dim + d] = f32_to_bf16_rn(inp[idx]);
+    }
+}
+"#;
+
+/// Pre-compiled NVRTC CUDA kernel bundle bound to a shared `CudaContext` and `CudaStream`.
+pub struct CudaKernelContext {
+    ctx: Arc<CudaContext>,
+    stream: Arc<CudaStream>,
+    _module: Arc<CudaModule>,
+    fn_preproc: CudaFunction,
+    fn_rmsnorm: CudaFunction,
+    fn_layernorm: CudaFunction,
+    fn_ada_rmsnorm: CudaFunction,
+    fn_rope: CudaFunction,
+    fn_softmax: CudaFunction,
+    fn_swiglu: CudaFunction,
+    fn_gelu: CudaFunction,
+    fn_sdpa: CudaFunction,
+    fn_add_inplace: CudaFunction,
+    fn_shd_to_hsd: CudaFunction,
+    fn_hsd_to_shd: CudaFunction,
+    fn_f32_to_bf16: CudaFunction,
+    fn_bf16_to_f32: CudaFunction,
+    fn_rmsnorm_to_bf16: CudaFunction,
+    fn_swiglu_bf16: CudaFunction,
+    fn_add_bf16_to_f32: CudaFunction,
+    fn_hsd_f32_to_shd_bf16: CudaFunction,
+    dummy_f32: CudaSlice<f32>,
+}
+
+impl CudaKernelContext {
+    /// Initializes a new CUDA context on `ordinal` and compiles all `ert-kernels` PTX once.
+    pub fn new(ordinal: usize) -> Result<Self, String> {
+        let ctx = CudaContext::new(ordinal).map_err(|e| format!("CudaContext::new({ordinal}) failed: {e}"))?;
+        let stream = ctx.default_stream();
+        Self::with_context_and_stream(ctx, stream)
+    }
+
+    /// Attaches `ert-kernels` to an existing shared `CudaContext` and `CudaStream` (for `ert-tensor` / `CudaGraph`).
+    pub fn with_context_and_stream(ctx: Arc<CudaContext>, stream: Arc<CudaStream>) -> Result<Self, String> {
+        let ptx = compile_ptx(CUDA_KERNEL_SRC).map_err(|e| format!("NVRTC compile_ptx failed: {e}"))?;
+        let module = ctx.load_module(ptx).map_err(|e| format!("load_module failed: {e}"))?;
+        let load = |name: &str| {
+            module
+                .load_function(name)
+                .map_err(|e| format!("load {name} failed: {e}"))
+        };
+        let fn_preproc = load("preprocess_rgb_u8_chw_kernel")?;
+        let fn_rmsnorm = load("rmsnorm_fp32_kernel")?;
+        let fn_layernorm = load("layernorm_fp32_kernel")?;
+        let fn_ada_rmsnorm = load("ada_rmsnorm_fp32_kernel")?;
+        let fn_rope = load("rope_fp32_inplace_kernel")?;
+        let fn_softmax = load("softmax_fp32_kernel")?;
+        let fn_swiglu = load("swiglu_fp32_kernel")?;
+        let fn_gelu = load("gelu_tanh_fp32_kernel")?;
+        let fn_sdpa = load("sdpa_fp32_kernel")?;
+        let fn_add_inplace = load("add_inplace_fp32_kernel")?;
+        let fn_shd_to_hsd = load("transpose_shd_to_hsd_kernel")?;
+        let fn_hsd_to_shd = load("transpose_hsd_to_shd_kernel")?;
+        let fn_f32_to_bf16 = load("f32_to_bf16_kernel")?;
+        let fn_bf16_to_f32 = load("bf16_to_f32_kernel")?;
+        let fn_rmsnorm_to_bf16 = load("rmsnorm_f32_to_bf16_kernel")?;
+        let fn_swiglu_bf16 = load("swiglu_bf16_fp32acc_kernel")?;
+        let fn_add_bf16_to_f32 = load("add_bf16_to_f32_inplace_kernel")?;
+        let fn_hsd_f32_to_shd_bf16 = load("transpose_hsd_f32_to_shd_bf16_kernel")?;
+        let dummy_f32 = stream
+            .alloc_zeros::<f32>(1)
+            .map_err(|e| format!("alloc dummy_f32 failed: {e}"))?;
+        Ok(Self {
+            ctx,
+            stream,
+            _module: module,
+            fn_preproc,
+            fn_rmsnorm,
+            fn_layernorm,
+            fn_ada_rmsnorm,
+            fn_rope,
+            fn_softmax,
+            fn_swiglu,
+            fn_gelu,
+            fn_sdpa,
+            fn_add_inplace,
+            fn_shd_to_hsd,
+            fn_hsd_to_shd,
+            fn_f32_to_bf16,
+            fn_bf16_to_f32,
+            fn_rmsnorm_to_bf16,
+            fn_swiglu_bf16,
+            fn_add_bf16_to_f32,
+            fn_hsd_f32_to_shd_bf16,
+            dummy_f32,
+        })
+    }
+
+    pub fn context(&self) -> &Arc<CudaContext> {
+        &self.ctx
+    }
+
+    pub fn stream(&self) -> &Arc<CudaStream> {
+        &self.stream
+    }
+
+    /// Zero-allocation hot-loop launch: raw RGB u8 device buffer -> CHW f32 device buffer.
+    pub fn preprocess_rgb_u8_chw_cuda(
+        &self,
+        raw_hwc: &CudaSlice<u8>,
+        out_chw: &mut CudaSlice<f32>,
+        cfg: &PreprocessConfig,
+    ) -> Result<(), String> {
+        assert!(cfg.in_h > 0 && cfg.in_w > 0 && cfg.out_h > 0 && cfg.out_w > 0);
+        let total = (cfg.out_h * cfg.out_w) as u32;
+        let grid = total.div_ceil(PREPROC_BLOCK).clamp(1, 65535);
+        let launch_cfg = LaunchConfig {
+            grid_dim: (grid, 1, 1),
+            block_dim: (PREPROC_BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (in_h, in_w, out_h, out_w) = (cfg.in_h as i32, cfg.in_w as i32, cfg.out_h as i32, cfg.out_w as i32);
+        let (mr, mg, mb) = (cfg.mean[0], cfg.mean[1], cfg.mean[2]);
+        let (sr, sg, sb) = (cfg.std[0], cfg.std[1], cfg.std[2]);
+
+        let mut builder = self.stream.launch_builder(&self.fn_preproc);
+        builder.arg(raw_hwc);
+        builder.arg(out_chw);
+        builder.arg(&in_h);
+        builder.arg(&in_w);
+        builder.arg(&out_h);
+        builder.arg(&out_w);
+        builder.arg(&mr);
+        builder.arg(&mg);
+        builder.arg(&mb);
+        builder.arg(&sr);
+        builder.arg(&sg);
+        builder.arg(&sb);
+        unsafe { builder.launch(launch_cfg) }.map_err(|e| format!("launch preproc failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Zero-allocation hot-loop launch: FP32-accumulated RMSNorm on pre-allocated device buffers.
+    pub fn rmsnorm_fp32_cuda(
+        &self,
+        x: &CudaSlice<f32>,
+        gamma: Option<&CudaSlice<f32>>,
+        out: &mut CudaSlice<f32>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Result<(), String> {
+        assert!(rows > 0 && hidden > 0);
+        let (gamma_ref, has_gamma): (&CudaSlice<f32>, i32) = match gamma {
+            Some(g) => (g, 1),
+            None => (&self.dummy_f32, 0),
+        };
+        let hidden_i = hidden as i32;
+        let launch_cfg = LaunchConfig {
+            grid_dim: (rows as u32, 1, 1),
+            block_dim: (NORM_BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut builder = self.stream.launch_builder(&self.fn_rmsnorm);
+        builder.arg(x);
+        builder.arg(gamma_ref);
+        builder.arg(out);
+        builder.arg(&hidden_i);
+        builder.arg(&eps);
+        builder.arg(&has_gamma);
+        unsafe { builder.launch(launch_cfg) }.map_err(|e| format!("launch rmsnorm failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Zero-allocation hot-loop launch: two-pass FP32-accumulated LayerNorm on pre-allocated device buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layernorm_fp32_cuda(
+        &self,
+        x: &CudaSlice<f32>,
+        gamma: Option<&CudaSlice<f32>>,
+        beta: Option<&CudaSlice<f32>>,
+        out: &mut CudaSlice<f32>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Result<(), String> {
+        assert!(rows > 0 && hidden > 0);
+        let (gamma_ref, has_gamma): (&CudaSlice<f32>, i32) = match gamma {
+            Some(g) => (g, 1),
+            None => (&self.dummy_f32, 0),
+        };
+        let (beta_ref, has_beta): (&CudaSlice<f32>, i32) = match beta {
+            Some(b) => (b, 1),
+            None => (&self.dummy_f32, 0),
+        };
+        let hidden_i = hidden as i32;
+        let launch_cfg = LaunchConfig {
+            grid_dim: (rows as u32, 1, 1),
+            block_dim: (NORM_BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut builder = self.stream.launch_builder(&self.fn_layernorm);
+        builder.arg(x);
+        builder.arg(gamma_ref);
+        builder.arg(beta_ref);
+        builder.arg(out);
+        builder.arg(&hidden_i);
+        builder.arg(&eps);
+        builder.arg(&has_gamma);
+        builder.arg(&has_beta);
+        unsafe { builder.launch(launch_cfg) }.map_err(|e| format!("launch layernorm failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Host convenience wrapper for preprocessing (unit tests & offline parity audit).
+    pub fn preprocess_rgb_u8_chw_host(&self, raw_hwc: &[u8], cfg: &PreprocessConfig) -> Result<Vec<f32>, String> {
+        assert_eq!(raw_hwc.len(), cfg.input_bytes());
+        let d_in = self.stream.clone_htod(raw_hwc).map_err(|e| format!("htod raw_hwc failed: {e}"))?;
+        let mut d_out = self
+            .stream
+            .alloc_zeros::<f32>(cfg.output_elems())
+            .map_err(|e| format!("alloc out_chw failed: {e}"))?;
+        self.preprocess_rgb_u8_chw_cuda(&d_in, &mut d_out, cfg)?;
+        self.stream.clone_dtoh(&d_out).map_err(|e| format!("dtoh out_chw failed: {e}"))
+    }
+
+    /// Host convenience wrapper for RMSNorm.
+    pub fn rmsnorm_fp32_host(
+        &self,
+        x: &[f32],
+        gamma: Option<&[f32]>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Result<Vec<f32>, String> {
+        assert_eq!(x.len(), rows * hidden);
+        let d_x = self.stream.clone_htod(x).map_err(|e| format!("htod x failed: {e}"))?;
+        let d_g = match gamma {
+            Some(g) => {
+                assert_eq!(g.len(), hidden);
+                Some(self.stream.clone_htod(g).map_err(|e| format!("htod gamma failed: {e}"))?)
+            }
+            None => None,
+        };
+        let mut d_out = self
+            .stream
+            .alloc_zeros::<f32>(rows * hidden)
+            .map_err(|e| format!("alloc rmsnorm out failed: {e}"))?;
+        self.rmsnorm_fp32_cuda(&d_x, d_g.as_ref(), &mut d_out, rows, hidden, eps)?;
+        self.stream.clone_dtoh(&d_out).map_err(|e| format!("dtoh rmsnorm out failed: {e}"))
+    }
+
+    /// Host convenience wrapper for LayerNorm.
+    pub fn layernorm_fp32_host(
+        &self,
+        x: &[f32],
+        gamma: Option<&[f32]>,
+        beta: Option<&[f32]>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Result<Vec<f32>, String> {
+        assert_eq!(x.len(), rows * hidden);
+        let d_x = self.stream.clone_htod(x).map_err(|e| format!("htod x failed: {e}"))?;
+        let d_g = match gamma {
+            Some(g) => {
+                assert_eq!(g.len(), hidden);
+                Some(self.stream.clone_htod(g).map_err(|e| format!("htod gamma failed: {e}"))?)
+            }
+            None => None,
+        };
+        let d_b = match beta {
+            Some(b) => {
+                assert_eq!(b.len(), hidden);
+                Some(self.stream.clone_htod(b).map_err(|e| format!("htod beta failed: {e}"))?)
+            }
+            None => None,
+        };
+        let mut d_out = self
+            .stream
+            .alloc_zeros::<f32>(rows * hidden)
+            .map_err(|e| format!("alloc layernorm out failed: {e}"))?;
+        self.layernorm_fp32_cuda(&d_x, d_g.as_ref(), d_b.as_ref(), &mut d_out, rows, hidden, eps)?;
+        self.stream.clone_dtoh(&d_out).map_err(|e| format!("dtoh layernorm out failed: {e}"))
+    }
+
+    /// Zero-allocation hot-loop AdaRMSNorm on device buffers.
+    pub fn ada_rmsnorm_fp32_cuda(
+        &self,
+        x: &CudaSlice<f32>,
+        scale: &CudaSlice<f32>,
+        shift: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Result<(), String> {
+        let hidden_i = hidden as i32;
+        let launch_cfg = LaunchConfig {
+            grid_dim: (rows as u32, 1, 1),
+            block_dim: (NORM_BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut b = self.stream.launch_builder(&self.fn_ada_rmsnorm);
+        b.arg(x).arg(scale).arg(shift).arg(out).arg(&hidden_i).arg(&eps);
+        unsafe { b.launch(launch_cfg) }.map_err(|e| format!("launch ada_rmsnorm failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Zero-allocation hot-loop in-place RoPE on device buffer `[seq_len, num_heads, head_dim]`.
+    pub fn rope_fp32_inplace_cuda(
+        &self,
+        x: &mut CudaSlice<f32>,
+        seq_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+        pos_offset: usize,
+        theta_base: f32,
+    ) -> Result<(), String> {
+        let total = (seq_len * num_heads * (head_dim / 2)) as u32;
+        let grid = total.div_ceil(256).clamp(1, 65535);
+        let launch_cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let (sl, nh, hd, po) = (seq_len as i32, num_heads as i32, head_dim as i32, pos_offset as i32);
+        let mut b = self.stream.launch_builder(&self.fn_rope);
+        b.arg(x).arg(&sl).arg(&nh).arg(&hd).arg(&po).arg(&theta_base);
+        unsafe { b.launch(launch_cfg) }.map_err(|e| format!("launch rope failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Zero-allocation hot-loop row-wise FP32 Softmax on `[rows, cols]`.
+    pub fn softmax_fp32_cuda(
+        &self,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), String> {
+        let cols_i = cols as i32;
+        let launch_cfg = LaunchConfig {
+            grid_dim: (rows as u32, 1, 1),
+            block_dim: (NORM_BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut b = self.stream.launch_builder(&self.fn_softmax);
+        b.arg(x).arg(out).arg(&cols_i);
+        unsafe { b.launch(launch_cfg) }.map_err(|e| format!("launch softmax failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Zero-allocation hot-loop fused SwiGLU: `out = silu(gate) * up`.
+    pub fn swiglu_fp32_cuda(
+        &self,
+        gate: &CudaSlice<f32>,
+        up: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        n: usize,
+    ) -> Result<(), String> {
+        let grid = (n as u32).div_ceil(256).clamp(1, 65535);
+        let n_i = n as i32;
+        let launch_cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_swiglu);
+        b.arg(gate).arg(up).arg(out).arg(&n_i);
+        unsafe { b.launch(launch_cfg) }.map_err(|e| format!("launch swiglu failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Zero-allocation hot-loop GELU (tanh approximation).
+    pub fn gelu_tanh_fp32_cuda(
+        &self,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        n: usize,
+    ) -> Result<(), String> {
+        let grid = (n as u32).div_ceil(256).clamp(1, 65535);
+        let n_i = n as i32;
+        let launch_cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_gelu);
+        b.arg(x).arg(out).arg(&n_i);
+        unsafe { b.launch(launch_cfg) }.map_err(|e| format!("launch gelu failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Zero-allocation hot-loop GQA SDPA (supports cross-attention and prefix-bidirectional + causal mask).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sdpa_fp32_cuda(
+        &self,
+        q: &CudaSlice<f32>,
+        k: &CudaSlice<f32>,
+        v: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        num_heads: usize,
+        num_kv_heads: usize,
+        seq_q: usize,
+        seq_k: usize,
+        head_dim: usize,
+        prefix_len: usize,
+        is_causal: bool,
+    ) -> Result<(), String> {
+        let total = (num_heads * seq_q) as u32;
+        let launch_cfg = LaunchConfig { grid_dim: (total, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 };
+        let (nh, nkvh, sq, sk, hd, pl, causal) = (
+            num_heads as i32,
+            num_kv_heads as i32,
+            seq_q as i32,
+            seq_k as i32,
+            head_dim as i32,
+            prefix_len as i32,
+            if is_causal { 1i32 } else { 0i32 },
+        );
+        let mut b = self.stream.launch_builder(&self.fn_sdpa);
+        b.arg(q)
+            .arg(k)
+            .arg(v)
+            .arg(out)
+            .arg(&nh)
+            .arg(&nkvh)
+            .arg(&sq)
+            .arg(&sk)
+            .arg(&hd)
+            .arg(&pl)
+            .arg(&causal);
+        unsafe { b.launch(launch_cfg) }.map_err(|e| format!("launch sdpa failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Zero-allocation in-place scaled add: `a[i] += scale * b[i]` (residual or Euler ODE step).
+    pub fn add_inplace_fp32_cuda(
+        &self,
+        a: &mut CudaSlice<f32>,
+        b: &CudaSlice<f32>,
+        scale: f32,
+        n: usize,
+    ) -> Result<(), String> {
+        let grid = (n as u32).div_ceil(256).clamp(1, 65535);
+        let n_i = n as i32;
+        let launch_cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut builder = self.stream.launch_builder(&self.fn_add_inplace);
+        builder.arg(a).arg(b).arg(&scale).arg(&n_i);
+        unsafe { builder.launch(launch_cfg) }.map_err(|e| format!("launch add_inplace failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Transposes `[seq_len, num_heads, head_dim]` -> `[num_heads, seq_len, head_dim]`.
+    pub fn transpose_shd_to_hsd_cuda(
+        &self,
+        inp: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        seq_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<(), String> {
+        let total = (seq_len * num_heads * head_dim) as u32;
+        let grid = total.div_ceil(256).clamp(1, 65535);
+        let (sl, nh, hd) = (seq_len as i32, num_heads as i32, head_dim as i32);
+        let launch_cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_shd_to_hsd);
+        b.arg(inp).arg(out).arg(&sl).arg(&nh).arg(&hd);
+        unsafe { b.launch(launch_cfg) }.map_err(|e| format!("launch shd_to_hsd failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Transposes `[num_heads, seq_len, head_dim]` -> `[seq_len, num_heads, head_dim]`.
+    pub fn transpose_hsd_to_shd_cuda(
+        &self,
+        inp: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        seq_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<(), String> {
+        let total = (seq_len * num_heads * head_dim) as u32;
+        let grid = total.div_ceil(256).clamp(1, 65535);
+        let (sl, nh, hd) = (seq_len as i32, num_heads as i32, head_dim as i32);
+        let launch_cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_hsd_to_shd);
+        b.arg(inp).arg(out).arg(&sl).arg(&nh).arg(&hd);
+        unsafe { b.launch(launch_cfg) }.map_err(|e| format!("launch hsd_to_shd failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Converts FP32 device buffer to BF16 (IEEE round-to-nearest-even) for Tensor Core GEMM input.
+    pub fn f32_to_bf16_cuda(
+        &self,
+        inp: &CudaSlice<f32>,
+        out: &mut CudaSlice<half::bf16>,
+        n: usize,
+    ) -> Result<(), String> {
+        let grid = (n as u32).div_ceil(256).clamp(1, 65535);
+        let n_i = n as i32;
+        let launch_cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_f32_to_bf16);
+        b.arg(inp).arg(out).arg(&n_i);
+        unsafe { b.launch(launch_cfg) }.map_err(|e| format!("launch f32_to_bf16 failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Converts BF16 device buffer back to FP32 for protected FP32 Norm/RoPE/SDPA/ODE ops.
+    pub fn bf16_to_f32_cuda(
+        &self,
+        inp: &CudaSlice<half::bf16>,
+        out: &mut CudaSlice<f32>,
+        n: usize,
+    ) -> Result<(), String> {
+        let grid = (n as u32).div_ceil(256).clamp(1, 65535);
+        let n_i = n as i32;
+        let launch_cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_bf16_to_f32);
+        b.arg(inp).arg(out).arg(&n_i);
+        unsafe { b.launch(launch_cfg) }.map_err(|e| format!("launch bf16_to_f32 failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Fused FP32-accumulated RMSNorm -> BF16 output.
+    pub fn rmsnorm_f32_to_bf16_cuda(
+        &self,
+        x: &CudaSlice<f32>,
+        gamma: &CudaSlice<f32>,
+        out_bf16: &mut CudaSlice<half::bf16>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Result<(), String> {
+        let hidden_i = hidden as i32;
+        let launch_cfg = LaunchConfig {
+            grid_dim: (rows as u32, 1, 1),
+            block_dim: (NORM_BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut b = self.stream.launch_builder(&self.fn_rmsnorm_to_bf16);
+        b.arg(x).arg(gamma).arg(out_bf16).arg(&hidden_i).arg(&eps);
+        unsafe { b.launch(launch_cfg) }.map_err(|e| format!("launch rmsnorm_f32_to_bf16 failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Fused SwiGLU with BF16 I/O and FP32 internal math.
+    pub fn swiglu_bf16_fp32acc_cuda(
+        &self,
+        gate: &CudaSlice<half::bf16>,
+        up: &CudaSlice<half::bf16>,
+        out: &mut CudaSlice<half::bf16>,
+        n: usize,
+    ) -> Result<(), String> {
+        let grid = (n as u32).div_ceil(256).clamp(1, 65535);
+        let n_i = n as i32;
+        let launch_cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_swiglu_bf16);
+        b.arg(gate).arg(up).arg(out).arg(&n_i);
+        unsafe { b.launch(launch_cfg) }.map_err(|e| format!("launch swiglu_bf16 failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Fused residual add: FP32 `a[i] += bf16_to_f32(b[i])`.
+    pub fn add_bf16_to_f32_inplace_cuda(
+        &self,
+        a: &mut CudaSlice<f32>,
+        b: &CudaSlice<half::bf16>,
+        n: usize,
+    ) -> Result<(), String> {
+        let grid = (n as u32).div_ceil(256).clamp(1, 65535);
+        let n_i = n as i32;
+        let launch_cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut builder = self.stream.launch_builder(&self.fn_add_bf16_to_f32);
+        builder.arg(a).arg(b).arg(&n_i);
+        unsafe { builder.launch(launch_cfg) }.map_err(|e| format!("launch add_bf16_to_f32 failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Fused transpose `[H, S, D]` FP32 -> `[S, H, D]` BF16.
+    pub fn transpose_hsd_f32_to_shd_bf16_cuda(
+        &self,
+        inp: &CudaSlice<f32>,
+        out_bf16: &mut CudaSlice<half::bf16>,
+        seq_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<(), String> {
+        let total = (seq_len * num_heads * head_dim) as u32;
+        let grid = total.div_ceil(256).clamp(1, 65535);
+        let (sl, nh, hd) = (seq_len as i32, num_heads as i32, head_dim as i32);
+        let launch_cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_hsd_f32_to_shd_bf16);
+        b.arg(inp).arg(out_bf16).arg(&sl).arg(&nh).arg(&hd);
+        unsafe { b.launch(launch_cfg) }.map_err(|e| format!("launch hsd_f32_to_shd_bf16 failed: {e}"))?;
+        Ok(())
+    }
+}

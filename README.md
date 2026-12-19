@@ -1,9 +1,9 @@
 # EmbodiedRT
 
-> **Rust-First Deterministic Embodied Runtime for Real-Time Multimodal & Robotic AI (VLA / WAM / Edge Policies)**
+> **General-Purpose Rust-First Embodied Inference Framework, Deterministic Runtime & Optimizer (VLA / WAM / GR00T / Motus 2.0)**
 
-**Positioning — Embodied Runtime, NOT another GEMM/compiler wheel:**
-- **What `EmbodiedRT` IS**: The deterministic **Embodied Runtime** (control plane, zero-copy vision/KV/action-loop orchestrator, multi-service GPU+NPU scheduler, 50 Hz RTC action executor + watchdog, and train–infer parity gate) that turns foundation models into rock-solid real-time robot controllers.
+**Positioning — General-Purpose Embodied Framework / Runtime / Optimizer, NOT another GEMM wheel:**
+- **What `EmbodiedRT` IS**: A general-purpose, model-agnostic **embodied inference framework, deterministic runtime, and graph/kernel/precision optimizer** (zero-copy vision/tactile/KV/action-loop orchestrator, multi-service GPU+NPU scheduler, 50 Hz RTC action executor + watchdog, and train–infer parity gate) with reference adapters for the latest open-source VLAs (`SmolVLA`, `π0.5`, `OpenVLA-OFT`), WAMs (`Motus 2.0`, `DreamZero`), NVIDIA `GR00T N1.7`, and day-one readiness for upcoming `GR00T 2`.
 - **What `EmbodiedRT` is NOT**: We do **not** compete head-on with `TensorRT`, `FlashInfer`, `cuBLAS`, or `ONNX Runtime` by rewriting general-purpose graph compilers or GEMM libraries from scratch. Instead, `EmbodiedRT` treats them (plus NVIDIA `cutile-rs` / `CubeCL`) as **pluggable execution backends**, while owning the embodied-native runtime layer that none of them provide.
 
 `EmbodiedRT` bridges the gap between cloud LLM serving engines (`vLLM` / `SGLang`), static single-graph compilers (`TensorRT`), and Python research stacks (`LeRobot`):
@@ -35,6 +35,7 @@ EmbodiedRT/
 
 - **Product Requirements (PRD)**: [docs/PRD.md](docs/PRD.md)
 - **System Architecture**: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- **Engineering Specs (Per-Crate Contracts)**: [docs/spec/README.md](docs/spec/README.md)
 - **Phase 0 → Phase 3 Roadmap**: [docs/ROADMAP.md](docs/ROADMAP.md)
 - **Core RFC**: [rfcs/0001-core-architecture.md](rfcs/0001-core-architecture.md)
 

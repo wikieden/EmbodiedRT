@@ -1,6 +1,6 @@
-//! `embodiedrt` CLI: demo | audit | plan
+//! `embodiedrt` CLI: demo | audit | plan | inspect <safetensors>
 use ert_orchestrator::default_thor_groot2_isaac_plan;
-use ert_paradigms::FlowActionExpertRunner;
+use ert_paradigms::{FlowActionExpertRunner, SafetensorsArchive};
 use ert_parity::{check_layer_parity, rl_mismatch_ratio};
 use ert_realtime::AsyncRtcQueue;
 
@@ -38,6 +38,26 @@ fn main() {
                 println!("  {:<28} | {:<15?} | {:?}", svc.name, svc.tier, svc.target);
             }
         }
-        _ => println!("Usage: embodiedrt [demo | audit | plan]"),
+        "inspect" => {
+            let path = std::env::args().nth(2).unwrap_or_else(|| {
+                eprintln!("Usage: embodiedrt inspect <path/to/model.safetensors>");
+                std::process::exit(1);
+            });
+            let archive = SafetensorsArchive::from_file(&path).unwrap_or_else(|e| {
+                eprintln!("Failed to open {path}: {e}");
+                std::process::exit(1);
+            });
+            let metas = archive.list_tensors().unwrap();
+            let total_params: usize = metas.iter().map(|m| m.num_elems).sum();
+            println!(
+                "=== Safetensors Inspect: {path} ({} tensors, {:.2}M params) ===",
+                metas.len(),
+                total_params as f64 / 1e6
+            );
+            for m in metas.iter().take(12) {
+                println!("  {:<64} | {:<4} | {:?}", m.name, m.dtype, m.shape);
+            }
+        }
+        _ => println!("Usage: embodiedrt [demo | audit | plan | inspect <safetensors>]"),
     }
 }
