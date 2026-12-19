@@ -1,0 +1,11 @@
+[package]
+name = "ert-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ert-orchestrator = { path = "../ert-orchestrator" }
+ert-paradigms = { path = "../ert-paradigms" }
+ert-parity = { path = "../ert-parity" }
+ert-realtime = { path = "../ert-realtime" }

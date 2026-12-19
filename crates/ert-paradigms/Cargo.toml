@@ -1,0 +1,9 @@
+[package]
+name = "ert-paradigms"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ert-kernels = { path = "../ert-kernels" }
+ert-kv = { path = "../ert-kv" }

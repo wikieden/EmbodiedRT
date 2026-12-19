@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ert-tensor",
+    "crates/ert-kernels",
+    "crates/ert-kv",
+    "crates/ert-parity",
+    "crates/ert-realtime",
+    "crates/ert-orchestrator",
+    "crates/ert-paradigms",
+    "crates/ert-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/wikieden/EmbodiedRT"
+description = "Rust-first deterministic inference engine for embodied AI (VLA / WAM / multimodal robotics)"
