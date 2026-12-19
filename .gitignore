@@ -4,3 +4,4 @@ Cargo.lock
 *.onnx
 *.nsys-rep
 .DS_Store
+crates/ert-py/target/

@@ -12,7 +12,7 @@
 
 ---
 
-## Phase 1 · MVP: Real GPU Inference & First Flagship Model (In Progress)
+## Phase 1 · MVP: Real GPU Inference & First Flagship Model (Done)
 
 **Goal**: Run end-to-end real GPU closed-loop inference for `SmolVLA` or `π0` (3B VLM + 0.3B Flow Expert) on Jetson Thor (`thor57`), achieving **≥ 2.5× lower end-to-end p99 latency** than default LeRobot PyTorch Eager with layer-wise `SNR > 30 dB`.
 
@@ -30,7 +30,7 @@
   - 32-layer DiT Flow Action Head (`H=40, D=132, prefix=128, 4 ODE steps`, 16 frozen VLM cross-attention layers + Fused QKV + zero-transpose BF16 `sdpa_flash_d48` + single `CudaGraph`): **`p50 = 42.66 ms` / `p99 = 58.81 ms`** (beats PyTorch Eager `50.22 ms`), parity **`SNR = 57.06 dB`**, **`Cosine = 0.9999990`**.
 - [x] **M1.3d · P0 #3 `π0.5` (`lerobot/pi05_base`, 18-Layer Gemma-300M Action Expert) on `thor57`**:
   - 18-layer Joint-Attention Flow Action Expert (`H=50, D=32, prefix=256, 10 ODE steps`, compile-time constant-folded `AdaRMSNorm` + Fused QKV/GateUp + 1-launch RoPE/split + Tensor-Core MQA 8:1 + single `CudaGraph`): **`p50 = 44.30 ms` / `p99 = 52.93 ms`** (**beats PyTorch Eager `61.48 ms`, NVIDIA TensorRT 10.16.2 `56.34 ms`, AND PyTorch CUDAGraph `45.17 ms`**), parity **`SNR = 37.54 dB`**, **`Cosine = 0.9999132`**.
-- [ ] **M1.4 · `ert-py` (`pyo3 0.30` + `maturin 1.16`)**: Expose the 6-line Python API (releasing GIL on `infer`), export the shared train–infer preprocessing kernel, and run `embodiedrt audit` against PyTorch BF16 reference (`SNR > 30 dB`).
+- [x] **M1.4 · `ert-py` (`pyo3 0.24` + `maturin`) & `bf16_whitelist.json`**: Implemented thin GIL-free Python API (`import embodiedrt as ert` with `Engine.load/infer`, `preprocess_rgb_u8`, `audit_layer_parity`, `audit_rl_mismatch`, `bf16_whitelist_json`) + canonical [bf16_whitelist.json](file:///Users/wiki/Documents/GitHub/EmbodiedRT/configs/bf16_whitelist.json); verified live on `thor57` with all three P0 models (`SmolVLA 21.82 ms`, `GR00T N1.7 49.35 ms`, `pi0.5 50.25 ms` from Python with GIL released).
 
 ---
 

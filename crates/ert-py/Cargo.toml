@@ -1,0 +1,21 @@
+[package]
+name = "ert-py"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[lib]
+name = "embodiedrt"
+crate-type = ["cdylib"]
+
+[features]
+default = []
+cuda-nvrtc = ["ert-tensor/cuda-nvrtc", "ert-kernels/cuda-nvrtc", "ert-paradigms/cuda-nvrtc", "dep:half"]
+
+[dependencies]
+pyo3 = { version = "0.24", features = ["extension-module"] }
+half = { version = "2.7", optional = true }
+ert-tensor = { path = "../ert-tensor" }
+ert-kernels = { path = "../ert-kernels" }
+ert-parity = { path = "../ert-parity" }
+ert-paradigms = { path = "../ert-paradigms" }

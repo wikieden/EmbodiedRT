@@ -1,0 +1,47 @@
+{
+  "schema_version": "1.0",
+  "description": "EmbodiedRT precision whitelist: modules that MUST remain in FP32/BF16 accumulation during FP8/W4A16/NVFP4 quantization to preserve SNR >= 30 dB and RL KL < 1e-3.",
+  "global_invariants": {
+    "min_layer_snr_db": 30.0,
+    "min_layer_cosine": 0.999,
+    "max_rl_per_step_kl": 0.001,
+    "rl_seq_ratio_bounds": [0.9, 1.15]
+  },
+  "fp32_acc_always": [
+    "*.input_layernorm*",
+    "*.post_attention_layernorm*",
+    "*.norm*",
+    "*.norm1*",
+    "*.norm2*",
+    "*.rope*",
+    "*.softmax*",
+    "*.router*",
+    "*.ode_integrator*"
+  ],
+  "bf16_io_protected": [
+    "model.action_in_proj.*",
+    "model.action_out_proj.*",
+    "action_in_proj.*",
+    "action_out_proj.*",
+    "action_head.action_encoder.*",
+    "action_head.action_decoder.*",
+    "action_head.model.proj_out_2.*",
+    "time_mlp_in.*",
+    "time_mlp_out.*"
+  ],
+  "quantizable_fp8_or_w4a16": [
+    "*.self_attn.q_proj*",
+    "*.self_attn.k_proj*",
+    "*.self_attn.v_proj*",
+    "*.self_attn.o_proj*",
+    "*.attn1.to_q*",
+    "*.attn1.to_k*",
+    "*.attn1.to_v*",
+    "*.attn1.to_out*",
+    "*.mlp.gate_proj*",
+    "*.mlp.up_proj*",
+    "*.mlp.down_proj*",
+    "*.ff.net.0.proj*",
+    "*.ff.net.2*"
+  ]
+}

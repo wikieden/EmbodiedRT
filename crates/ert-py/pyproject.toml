@@ -1,0 +1,14 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "embodiedrt"
+version = "0.1.0"
+description = "Rust-first deterministic inference engine for embodied AI (VLA / WAM / multimodal robotics)"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+
+[tool.maturin]
+module-name = "embodiedrt"
+features = ["pyo3/extension-module"]

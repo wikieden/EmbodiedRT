@@ -10,6 +10,7 @@ members = [
     "crates/ert-paradigms",
     "crates/ert-cli",
 ]
+exclude = ["crates/ert-py"]
 
 [workspace.package]
 version = "0.1.0"
