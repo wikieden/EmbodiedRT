@@ -1006,6 +1006,332 @@ extern "C" __global__ void geglu_bf16_fp32acc_kernel(
     }
 }
 
+// Fused packed SwiGLU on `[rows, 2 * ffn]` BF16 -> `[rows, ffn]` BF16 (from 1 fused Gate+Up GEMM).
+extern "C" __global__ void swiglu_packed_bf16_fp32acc_kernel(
+    const unsigned short* __restrict__ gate_up,
+    unsigned short* __restrict__ out,
+    int rows,
+    int ffn
+) {
+    int total = rows * ffn;
+    int stride = gridDim.x * blockDim.x;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        int r = idx / ffn;
+        int c = idx % ffn;
+        int base = r * (2 * ffn);
+        float g = bf16_to_f32_val(gate_up[base + c]);
+        float u = bf16_to_f32_val(gate_up[base + ffn + c]);
+        float silu = g / (1.0f + __expf(-g));
+        out[idx] = f32_to_bf16_rn(silu * u);
+    }
+}
+
+// Fused packed GeGLU on `[rows, 2 * ffn]` BF16 -> `[rows, ffn]` BF16 (from 1 fused Gate+Up GEMM).
+extern "C" __global__ void geglu_packed_bf16_fp32acc_kernel(
+    const unsigned short* __restrict__ gate_up,
+    unsigned short* __restrict__ out,
+    int rows,
+    int ffn
+) {
+    int total = rows * ffn;
+    int stride = gridDim.x * blockDim.x;
+    const float k = 0.7978845608f;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        int r = idx / ffn;
+        int c = idx % ffn;
+        int base = r * (2 * ffn);
+        float g = bf16_to_f32_val(gate_up[base + c]);
+        float u = bf16_to_f32_val(gate_up[base + ffn + c]);
+        float inner = k * (g + 0.044715f * g * g * g);
+        float gelu = 0.5f * g * (1.0f + tanhf(inner));
+        out[idx] = f32_to_bf16_rn(gelu * u);
+    }
+}
+
+// In-place FP32-math RoPE directly on BF16 `[seq_len, row_stride]` starting at `col_off`.
+extern "C" __global__ void rope_bf16_strided_inplace_kernel(
+    unsigned short* __restrict__ x,
+    int seq_len,
+    int num_heads,
+    int head_dim,
+    int row_stride,
+    int col_off,
+    int pos_offset,
+    float theta_base
+) {
+    int half = head_dim >> 1;
+    int total = seq_len * num_heads * half;
+    int stride = gridDim.x * blockDim.x;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        int i = idx % half;
+        int tmp = idx / half;
+        int h = tmp % num_heads;
+        int s = tmp / num_heads;
+        int base = s * row_stride + col_off + h * head_dim;
+
+        float angle = (float)(pos_offset + s) * powf(theta_base, -2.0f * (float)i / (float)head_dim);
+        float sin_v, cos_v;
+        sincosf(angle, &sin_v, &cos_v);
+
+        float x0 = bf16_to_f32_val(x[base + i]);
+        float x1 = bf16_to_f32_val(x[base + half + i]);
+        x[base + i]        = f32_to_bf16_rn(x0 * cos_v - x1 * sin_v);
+        x[base + half + i] = f32_to_bf16_rn(x1 * cos_v + x0 * sin_v);
+    }
+}
+
+// Fused QKV split + FP32 RoPE(Q, K) + transposed V write for MQA (pi0.5: 8 Q heads, 1 KV head, D=256).
+// Replaces 7 separate kernels with 1 single launch!
+extern "C" __global__ void qkv_split_rope_mqa_bf16_kernel(
+    const unsigned short* __restrict__ qkv,
+    unsigned short* __restrict__ q_out,
+    unsigned short* __restrict__ k_joint,
+    unsigned short* __restrict__ v_joint_t,
+    int seq_len,
+    int num_heads,
+    int head_dim,
+    int prefix_len,
+    float theta_base
+) {
+    int q_dim = num_heads * head_dim;
+    int qkv_stride = q_dim + 2 * head_dim;
+    int seq_k = prefix_len + seq_len;
+    int half = head_dim >> 1;
+
+    // 1. Q + K RoPE pairs: total = seq_len * (num_heads + 1) * half
+    int total_pairs = seq_len * (num_heads + 1) * half;
+    int stride = gridDim.x * blockDim.x;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total_pairs; idx += stride) {
+        int i = idx % half;
+        int tmp = idx / half;
+        int h = tmp % (num_heads + 1);
+        int s = tmp / (num_heads + 1);
+
+        float angle = (float)(prefix_len + s) * powf(theta_base, -2.0f * (float)i / (float)head_dim);
+        float sin_v, cos_v;
+        sincosf(angle, &sin_v, &cos_v);
+
+        int src_base = s * qkv_stride + h * head_dim;
+        float x0 = bf16_to_f32_val(qkv[src_base + i]);
+        float x1 = bf16_to_f32_val(qkv[src_base + half + i]);
+        unsigned short r0 = f32_to_bf16_rn(x0 * cos_v - x1 * sin_v);
+        unsigned short r1 = f32_to_bf16_rn(x1 * cos_v + x0 * sin_v);
+
+        if (h < num_heads) {
+            int dst_base = (s * num_heads + h) * head_dim;
+            q_out[dst_base + i]        = r0;
+            q_out[dst_base + half + i] = r1;
+        } else {
+            int dst_base = (prefix_len + s) * head_dim;
+            k_joint[dst_base + i]        = r0;
+            k_joint[dst_base + half + i] = r1;
+        }
+    }
+
+    // 2. V transposed write: src [seq_len, head_dim] -> v_joint_t [head_dim, seq_k] at col prefix_len
+    int total_v = seq_len * head_dim;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total_v; idx += stride) {
+        int d = idx % head_dim;
+        int s = idx / head_dim;
+        unsigned short val = qkv[s * qkv_stride + q_dim + head_dim + d];
+        v_joint_t[d * seq_k + prefix_len + s] = val;
+    }
+}
+
+// Zero-transpose BF16-I/O FP32-acc 8-warp FlashAttention for head_dim == 48 (GR00T N1.7 32L DiT).
+// Reads Q/K/V directly from `[seq, stride]` BF16 buffers (supports packed QKV!) and writes `[seq_q, nh*48]` BF16.
+extern "C" __global__ void sdpa_flash_d48_shd_bf16_kernel(
+    const unsigned short* __restrict__ q,
+    const unsigned short* __restrict__ k,
+    const unsigned short* __restrict__ v,
+    unsigned short* __restrict__ out,
+    int num_heads,
+    int num_kv_heads,
+    int seq_q,
+    int seq_k,
+    int q_stride,
+    int k_stride,
+    int k_col_off,
+    int v_stride,
+    int v_col_off
+) {
+    constexpr int TILE_K = 32;
+    __shared__ float sK[TILE_K][48];
+    __shared__ float sV[TILE_K][48];
+
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int h = blockIdx.y;
+    int qi = blockIdx.x * 8 + warp;
+    bool valid_q = (qi < seq_q);
+    bool has_hi = (lane < 16);
+
+    int group_size = num_heads / num_kv_heads;
+    int kvh = h / group_size;
+    int q_base = qi * q_stride + h * 48;
+    const float scale = 0.144337567f;
+
+    float q0 = valid_q ? bf16_to_f32_val(__ldg(&q[q_base + lane])) : 0.0f;
+    float q1 = (valid_q && has_hi) ? bf16_to_f32_val(__ldg(&q[q_base + lane + 32])) : 0.0f;
+    float a0 = 0.0f, a1 = 0.0f;
+    float max_score = -3.402823466e38f;
+    float sum_exp = 0.0f;
+
+    for (int k_start = 0; k_start < seq_k; k_start += TILE_K) {
+        int tile_len = seq_k - k_start;
+        if (tile_len > TILE_K) tile_len = TILE_K;
+
+        int total_tile = tile_len * 48;
+        for (int i = tid; i < total_tile; i += 256) {
+            int r = i / 48;
+            int c = i % 48;
+            int ki = k_start + r;
+            sK[r][c] = bf16_to_f32_val(__ldg(&k[ki * k_stride + k_col_off + kvh * 48 + c]));
+            sV[r][c] = bf16_to_f32_val(__ldg(&v[ki * v_stride + v_col_off + kvh * 48 + c]));
+        }
+        __syncthreads();
+
+        if (valid_q) {
+            for (int j = 0; j < tile_len; ++j) {
+                float dot = q0 * sK[j][lane];
+                if (has_hi) dot += q1 * sK[j][lane + 32];
+                dot += __shfl_xor_sync(0xffffffff, dot, 16);
+                dot += __shfl_xor_sync(0xffffffff, dot, 8);
+                dot += __shfl_xor_sync(0xffffffff, dot, 4);
+                dot += __shfl_xor_sync(0xffffffff, dot, 2);
+                dot += __shfl_xor_sync(0xffffffff, dot, 1);
+                float score = dot * scale;
+
+                float v0 = sV[j][lane];
+                float v1 = has_hi ? sV[j][lane + 32] : 0.0f;
+                if (score > max_score) {
+                    float rescale = (max_score > -1e30f) ? __expf(max_score - score) : 0.0f;
+                    sum_exp = sum_exp * rescale + 1.0f;
+                    a0 = a0 * rescale + v0;
+                    if (has_hi) a1 = a1 * rescale + v1;
+                    max_score = score;
+                } else {
+                    float w = __expf(score - max_score);
+                    sum_exp += w;
+                    a0 += w * v0;
+                    if (has_hi) a1 += w * v1;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (valid_q) {
+        float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+        int out_base = (qi * num_heads + h) * 48;
+        out[out_base + lane] = f32_to_bf16_rn(a0 * inv_sum);
+        if (has_hi) out[out_base + lane + 32] = f32_to_bf16_rn(a1 * inv_sum);
+    }
+}
+
+// Zero-transpose BF16-I/O FP32-acc 8-warp FlashAttention for head_dim == 64 (SmolVLA 16L Expert).
+extern "C" __global__ void sdpa_flash_d64_shd_bf16_kernel(
+    const unsigned short* __restrict__ q,
+    const unsigned short* __restrict__ k,
+    const unsigned short* __restrict__ v,
+    unsigned short* __restrict__ out,
+    int num_heads,
+    int num_kv_heads,
+    int seq_q,
+    int seq_k,
+    int q_stride,
+    int k_stride,
+    int k_col_off,
+    int v_stride,
+    int v_col_off,
+    int is_causal
+) {
+    constexpr int TILE_K = 32;
+    __shared__ float sK[TILE_K][64];
+    __shared__ float sV[TILE_K][64];
+
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int h = blockIdx.y;
+    int qi = blockIdx.x * 8 + warp;
+    bool valid_q = (qi < seq_q);
+
+    int group_size = num_heads / num_kv_heads;
+    int kvh = h / group_size;
+    int q_base = qi * q_stride + h * 64;
+    const float scale = 0.125f;
+
+    float q0 = valid_q ? bf16_to_f32_val(__ldg(&q[q_base + lane])) : 0.0f;
+    float q1 = valid_q ? bf16_to_f32_val(__ldg(&q[q_base + lane + 32])) : 0.0f;
+    float a0 = 0.0f, a1 = 0.0f;
+    float max_score = -3.402823466e38f;
+    float sum_exp = 0.0f;
+
+    int k_limit = (is_causal != 0) ? (qi + 1) : seq_k;
+    if (k_limit > seq_k) k_limit = seq_k;
+    int block_k_max = seq_k;
+    if (is_causal != 0) {
+        int max_qi = blockIdx.x * 8 + 7;
+        if (max_qi >= seq_q) max_qi = seq_q - 1;
+        block_k_max = max_qi + 1;
+        if (block_k_max > seq_k) block_k_max = seq_k;
+    }
+
+    for (int k_start = 0; k_start < block_k_max; k_start += TILE_K) {
+        int tile_len = block_k_max - k_start;
+        if (tile_len > TILE_K) tile_len = TILE_K;
+
+        int total_tile = tile_len * 64;
+        for (int i = tid; i < total_tile; i += 256) {
+            int r = i >> 6;
+            int c = i & 63;
+            int ki = k_start + r;
+            sK[r][c] = bf16_to_f32_val(__ldg(&k[ki * k_stride + k_col_off + kvh * 64 + c]));
+            sV[r][c] = bf16_to_f32_val(__ldg(&v[ki * v_stride + v_col_off + kvh * 64 + c]));
+        }
+        __syncthreads();
+
+        if (valid_q && k_start < k_limit) {
+            int local_lim = k_limit - k_start;
+            if (local_lim > tile_len) local_lim = tile_len;
+            for (int j = 0; j < local_lim; ++j) {
+                float dot = q0 * sK[j][lane] + q1 * sK[j][lane + 32];
+                dot += __shfl_xor_sync(0xffffffff, dot, 16);
+                dot += __shfl_xor_sync(0xffffffff, dot, 8);
+                dot += __shfl_xor_sync(0xffffffff, dot, 4);
+                dot += __shfl_xor_sync(0xffffffff, dot, 2);
+                dot += __shfl_xor_sync(0xffffffff, dot, 1);
+                float score = dot * scale;
+
+                float v0 = sV[j][lane];
+                float v1 = sV[j][lane + 32];
+                if (score > max_score) {
+                    float rescale = (max_score > -1e30f) ? __expf(max_score - score) : 0.0f;
+                    sum_exp = sum_exp * rescale + 1.0f;
+                    a0 = a0 * rescale + v0;
+                    a1 = a1 * rescale + v1;
+                    max_score = score;
+                } else {
+                    float w = __expf(score - max_score);
+                    sum_exp += w;
+                    a0 += w * v0;
+                    a1 += w * v1;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (valid_q) {
+        float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+        int out_base = (qi * num_heads + h) * 64;
+        out[out_base + lane]      = f32_to_bf16_rn(a0 * inv_sum);
+        out[out_base + lane + 32] = f32_to_bf16_rn(a1 * inv_sum);
+    }
+}
+
 // Fused AdaRMSNorm: FP32 x [rows, hidden] -> BF16 out = rms_norm(x, eps) * (1 + scale) + shift.
 // `mod_3d` holds contiguous [scale(hidden), shift(hidden), gate(hidden)] in FP32.
 extern "C" __global__ void adarms_norm_f32_to_bf16_kernel(
@@ -1318,6 +1644,12 @@ pub struct CudaKernelContext {
     fn_f32_to_bf16_offset: CudaFunction,
     fn_transpose_write_bf16_cols: CudaFunction,
     fn_softmax_scaled_bf16: CudaFunction,
+    fn_swiglu_packed_bf16: CudaFunction,
+    fn_geglu_packed_bf16: CudaFunction,
+    fn_rope_bf16_strided: CudaFunction,
+    fn_qkv_split_rope_mqa_bf16: CudaFunction,
+    fn_sdpa_flash_d48_shd_bf16: CudaFunction,
+    fn_sdpa_flash_d64_shd_bf16: CudaFunction,
     dummy_f32: CudaSlice<f32>,
 }
 
@@ -1371,6 +1703,12 @@ impl CudaKernelContext {
         let fn_f32_to_bf16_offset = load("f32_to_bf16_offset_kernel")?;
         let fn_transpose_write_bf16_cols = load("transpose_write_bf16_cols_kernel")?;
         let fn_softmax_scaled_bf16 = load("softmax_scaled_bf16_fp32acc_kernel")?;
+        let fn_swiglu_packed_bf16 = load("swiglu_packed_bf16_fp32acc_kernel")?;
+        let fn_geglu_packed_bf16 = load("geglu_packed_bf16_fp32acc_kernel")?;
+        let fn_rope_bf16_strided = load("rope_bf16_strided_inplace_kernel")?;
+        let fn_qkv_split_rope_mqa_bf16 = load("qkv_split_rope_mqa_bf16_kernel")?;
+        let fn_sdpa_flash_d48_shd_bf16 = load("sdpa_flash_d48_shd_bf16_kernel")?;
+        let fn_sdpa_flash_d64_shd_bf16 = load("sdpa_flash_d64_shd_bf16_kernel")?;
         let dummy_f32 = stream
             .alloc_zeros::<f32>(1)
             .map_err(|e| format!("alloc dummy_f32 failed: {e}"))?;
@@ -1411,6 +1749,12 @@ impl CudaKernelContext {
             fn_f32_to_bf16_offset,
             fn_transpose_write_bf16_cols,
             fn_softmax_scaled_bf16,
+            fn_swiglu_packed_bf16,
+            fn_geglu_packed_bf16,
+            fn_rope_bf16_strided,
+            fn_qkv_split_rope_mqa_bf16,
+            fn_sdpa_flash_d48_shd_bf16,
+            fn_sdpa_flash_d64_shd_bf16,
             dummy_f32,
         })
     }
@@ -2162,6 +2506,160 @@ impl CudaKernelContext {
         let mut b = self.stream.launch_builder(&self.fn_softmax_scaled_bf16);
         b.arg(x).arg(out).arg(&cols_i).arg(&scale);
         unsafe { b.launch(launch_cfg) }.map_err(|e| format!("launch softmax_scaled_bf16 failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Fused packed SwiGLU on `[rows, 2 * ffn]` BF16 -> `[rows, ffn]` BF16.
+    pub fn swiglu_packed_bf16_fp32acc_cuda(
+        &self,
+        gate_up: &CudaSlice<half::bf16>,
+        out: &mut CudaSlice<half::bf16>,
+        rows: usize,
+        ffn: usize,
+    ) -> Result<(), String> {
+        let total = (rows * ffn) as u32;
+        let grid = total.div_ceil(256).clamp(1, 65535);
+        let (r_i, f_i) = (rows as i32, ffn as i32);
+        let launch_cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_swiglu_packed_bf16);
+        b.arg(gate_up).arg(out).arg(&r_i).arg(&f_i);
+        unsafe { b.launch(launch_cfg) }.map_err(|e| format!("launch swiglu_packed_bf16 failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Fused packed GeGLU on `[rows, 2 * ffn]` BF16 -> `[rows, ffn]` BF16.
+    pub fn geglu_packed_bf16_fp32acc_cuda(
+        &self,
+        gate_up: &CudaSlice<half::bf16>,
+        out: &mut CudaSlice<half::bf16>,
+        rows: usize,
+        ffn: usize,
+    ) -> Result<(), String> {
+        let total = (rows * ffn) as u32;
+        let grid = total.div_ceil(256).clamp(1, 65535);
+        let (r_i, f_i) = (rows as i32, ffn as i32);
+        let launch_cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_geglu_packed_bf16);
+        b.arg(gate_up).arg(out).arg(&r_i).arg(&f_i);
+        unsafe { b.launch(launch_cfg) }.map_err(|e| format!("launch geglu_packed_bf16 failed: {e}"))?;
+        Ok(())
+    }
+
+    /// In-place FP32-math RoPE directly on BF16 `[seq_len, row_stride]` at `col_off`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_bf16_strided_inplace_cuda(
+        &self,
+        x: &mut CudaSlice<half::bf16>,
+        seq_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+        row_stride: usize,
+        col_off: usize,
+        pos_offset: usize,
+        theta_base: f32,
+    ) -> Result<(), String> {
+        let total = (seq_len * num_heads * (head_dim / 2)) as u32;
+        let grid = total.div_ceil(256).clamp(1, 65535);
+        let (sl, nh, hd, rs, co, po) = (
+            seq_len as i32,
+            num_heads as i32,
+            head_dim as i32,
+            row_stride as i32,
+            col_off as i32,
+            pos_offset as i32,
+        );
+        let launch_cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_rope_bf16_strided);
+        b.arg(x).arg(&sl).arg(&nh).arg(&hd).arg(&rs).arg(&co).arg(&po).arg(&theta_base);
+        unsafe { b.launch(launch_cfg) }.map_err(|e| format!("launch rope_bf16_strided failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Fused QKV split + FP32 RoPE(Q, K) + transposed V write for MQA (`pi0.5`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qkv_split_rope_mqa_bf16_cuda(
+        &self,
+        qkv: &CudaSlice<half::bf16>,
+        q_out: &mut CudaSlice<half::bf16>,
+        k_joint: &mut CudaSlice<half::bf16>,
+        v_joint_t: &mut CudaSlice<half::bf16>,
+        seq_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+        prefix_len: usize,
+        theta_base: f32,
+    ) -> Result<(), String> {
+        let total = (seq_len * (num_heads + 1) * (head_dim / 2)) as u32;
+        let grid = total.div_ceil(256).clamp(1, 65535);
+        let (sl, nh, hd, pl) = (seq_len as i32, num_heads as i32, head_dim as i32, prefix_len as i32);
+        let launch_cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_qkv_split_rope_mqa_bf16);
+        b.arg(qkv).arg(q_out).arg(k_joint).arg(v_joint_t).arg(&sl).arg(&nh).arg(&hd).arg(&pl).arg(&theta_base);
+        unsafe { b.launch(launch_cfg) }.map_err(|e| format!("launch qkv_split_rope_mqa_bf16 failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Zero-transpose BF16-I/O FP32-acc FlashAttention for `head_dim == 48` or `64` in `[S, H, D]` layout.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sdpa_flash_shd_bf16_cuda(
+        &self,
+        q: &CudaSlice<half::bf16>,
+        k: &CudaSlice<half::bf16>,
+        v: &CudaSlice<half::bf16>,
+        out: &mut CudaSlice<half::bf16>,
+        num_heads: usize,
+        num_kv_heads: usize,
+        seq_q: usize,
+        seq_k: usize,
+        head_dim: usize,
+        q_stride: usize,
+        k_stride: usize,
+        k_col_off: usize,
+        v_stride: usize,
+        v_col_off: usize,
+        is_causal: bool,
+    ) -> Result<(), String> {
+        let func = match head_dim {
+            48 => &self.fn_sdpa_flash_d48_shd_bf16,
+            64 => &self.fn_sdpa_flash_d64_shd_bf16,
+            _ => return Err(format!("sdpa_flash_shd_bf16_cuda unsupported head_dim={head_dim}")),
+        };
+        let q_blocks = (seq_q as u32).div_ceil(8);
+        let launch_cfg = LaunchConfig {
+            grid_dim: (q_blocks, num_heads as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (nh, nkvh, sq, sk, qs, ks, kco, vs, vco, causal_i) = (
+            num_heads as i32,
+            num_kv_heads as i32,
+            seq_q as i32,
+            seq_k as i32,
+            q_stride as i32,
+            k_stride as i32,
+            k_col_off as i32,
+            v_stride as i32,
+            v_col_off as i32,
+            if is_causal { 1i32 } else { 0i32 },
+        );
+        let mut b = self.stream.launch_builder(func);
+        b.arg(q)
+            .arg(k)
+            .arg(v)
+            .arg(out)
+            .arg(&nh)
+            .arg(&nkvh)
+            .arg(&sq)
+            .arg(&sk)
+            .arg(&qs)
+            .arg(&ks)
+            .arg(&kco)
+            .arg(&vs)
+            .arg(&vco);
+        if head_dim == 64 {
+            b.arg(&causal_i);
+        }
+        unsafe { b.launch(launch_cfg) }.map_err(|e| format!("launch sdpa_flash_d{head_dim}_shd_bf16 failed: {e}"))?;
         Ok(())
     }
 }

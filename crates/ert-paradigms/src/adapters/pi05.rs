@@ -98,14 +98,13 @@ pub mod cuda_expert {
         out
     }
 
+    pub const QKV_DIM: usize = Q_DIM + 2 * KV_DIM; // 2560
+
     struct ExpertLayerWeights {
-        q_w: CudaSlice<half::bf16>,    // [2048, 1024]
-        k_w: CudaSlice<half::bf16>,    // [256, 1024]
-        v_w: CudaSlice<half::bf16>,    // [256, 1024]
-        o_w: CudaSlice<half::bf16>,    // [1024, 2048]
-        gate_w: CudaSlice<half::bf16>, // [4096, 1024]
-        up_w: CudaSlice<half::bf16>,   // [4096, 1024]
-        down_w: CudaSlice<half::bf16>, // [1024, 4096]
+        qkv_w: CudaSlice<half::bf16>,     // [2560, 1024] fused [q; k; v]
+        o_w: CudaSlice<half::bf16>,       // [1024, 2048]
+        gate_up_w: CudaSlice<half::bf16>, // [8192, 1024] fused [gate; up]
+        down_w: CudaSlice<half::bf16>,    // [1024, 4096]
     }
 
     struct StepModulations {
@@ -135,18 +134,14 @@ pub mod cuda_expert {
         actions_bf16: CudaSlice<half::bf16>, // [H, 32]
         x: CudaSlice<f32>,                   // [H, 1024]
         x_norm_bf16: CudaSlice<half::bf16>,  // [H, 1024]
+        qkv_bf16: CudaSlice<half::bf16>,     // [H, 2560] fused QKV
         q_bf16: CudaSlice<half::bf16>,       // [H, 2048] == [H*8, 256]
-        k_bf16: CudaSlice<half::bf16>,       // [H, 256]
-        v_bf16: CudaSlice<half::bf16>,       // [H, 256]
-        q_shd: CudaSlice<f32>,               // [H, 8, 256]
-        k_exp: CudaSlice<f32>,               // [H, 256]
         v_pref_bf16: CudaSlice<half::bf16>,  // [prefix_len, 256] temp for loading frozen V
         scores_bf16: CudaSlice<half::bf16>,  // [H*8, prefix_len + H]
         probs_bf16: CudaSlice<half::bf16>,   // [H*8, prefix_len + H]
         attn_bf16: CudaSlice<half::bf16>,    // [H*8, 256] == [H, 2048]
         o_bf16: CudaSlice<half::bf16>,       // [H, 1024]
-        mlp_gate: CudaSlice<half::bf16>,     // [H, 4096]
-        mlp_up: CudaSlice<half::bf16>,       // [H, 4096]
+        mlp_gate_up: CudaSlice<half::bf16>,  // [H, 8192] fused Gate+Up
         mlp_act: CudaSlice<half::bf16>,      // [H, 4096]
         mlp_out: CudaSlice<half::bf16>,      // [H, 1024]
         vel_bf16: CudaSlice<half::bf16>,     // [H, 32]
@@ -199,13 +194,15 @@ pub mod cuda_expert {
 
             for l in 0..LAYERS {
                 let p = format!("paligemma_with_expert.gemma_expert.model.layers.{l}");
+                let qk = format!("{p}.self_attn.q_proj.weight");
+                let kk = format!("{p}.self_attn.k_proj.weight");
+                let vk = format!("{p}.self_attn.v_proj.weight");
+                let gk = format!("{p}.mlp.gate_proj.weight");
+                let uk = format!("{p}.mlp.up_proj.weight");
                 layers.push(ExpertLayerWeights {
-                    q_w: up_bf16(&format!("{p}.self_attn.q_proj.weight"))?,
-                    k_w: up_bf16(&format!("{p}.self_attn.k_proj.weight"))?,
-                    v_w: up_bf16(&format!("{p}.self_attn.v_proj.weight"))?,
+                    qkv_w: archive.upload_concat_bf16(&[&qk, &kk, &vk], rt).map_err(|e| format!("{e}"))?,
                     o_w: up_bf16(&format!("{p}.self_attn.o_proj.weight"))?,
-                    gate_w: up_bf16(&format!("{p}.mlp.gate_proj.weight"))?,
-                    up_w: up_bf16(&format!("{p}.mlp.up_proj.weight"))?,
+                    gate_up_w: archive.upload_concat_bf16(&[&gk, &uk], rt).map_err(|e| format!("{e}"))?,
                     down_w: up_bf16(&format!("{p}.mlp.down_proj.weight"))?,
                 });
                 in_norm_wb.push((
@@ -263,18 +260,14 @@ pub mod cuda_expert {
                 actions_bf16: alloc_bf16(horizon * ACTION_DIM)?,
                 x: alloc_f32(horizon * HIDDEN)?,
                 x_norm_bf16: alloc_bf16(horizon * HIDDEN)?,
+                qkv_bf16: alloc_bf16(horizon * QKV_DIM)?,
                 q_bf16: alloc_bf16(horizon * Q_DIM)?,
-                k_bf16: alloc_bf16(horizon * KV_DIM)?,
-                v_bf16: alloc_bf16(horizon * KV_DIM)?,
-                q_shd: alloc_f32(horizon * Q_DIM)?,
-                k_exp: alloc_f32(horizon * KV_DIM)?,
                 v_pref_bf16: alloc_bf16(prefix_len * KV_DIM)?,
                 scores_bf16: alloc_bf16(horizon * NUM_HEADS * (prefix_len + horizon))?,
                 probs_bf16: alloc_bf16(horizon * NUM_HEADS * (prefix_len + horizon))?,
                 attn_bf16: alloc_bf16(horizon * Q_DIM)?,
                 o_bf16: alloc_bf16(horizon * HIDDEN)?,
-                mlp_gate: alloc_bf16(horizon * FFN)?,
-                mlp_up: alloc_bf16(horizon * FFN)?,
+                mlp_gate_up: alloc_bf16(horizon * 2 * FFN)?,
                 mlp_act: alloc_bf16(horizon * FFN)?,
                 mlp_out: alloc_bf16(horizon * HIDDEN)?,
                 vel_bf16: alloc_bf16(horizon * ACTION_DIM)?,
@@ -321,7 +314,6 @@ pub mod cuda_expert {
         ) -> Result<(), TensorError> {
             let h = self.horizon;
             let seq_k = self.prefix_len + h;
-            let kv_off = self.prefix_len * KV_DIM;
             let map_k = TensorError::CudaDriver;
 
             // 1. action_in_proj: [H, 32] -> [H, 1024]
@@ -337,7 +329,7 @@ pub mod cuda_expert {
             )?;
             kernels.bf16_to_f32_cuda(&self.x_norm_bf16, &mut self.x, h * HIDDEN).map_err(map_k)?;
 
-            // 2. 18-layer Gemma-300M Joint-Attention Transformer with AdaRMSNorm
+            // 2. 18-layer Gemma-300M Joint-Attention Transformer with AdaRMSNorm + Fused QKV/GateUp
             for l in 0..LAYERS {
                 let lw = &self.layers[l];
                 let in_mod = &self.step_mods[step_idx].in_mods[l];
@@ -345,27 +337,18 @@ pub mod cuda_expert {
 
                 kernels.adarms_norm_f32_to_bf16_cuda(&self.x, in_mod, &mut self.x_norm_bf16, h, HIDDEN, RMS_EPS).map_err(map_k)?;
 
-                rt.linear_bf16(&self.x_norm_bf16, &lw.q_w, None, &mut self.q_bf16, h, HIDDEN, Q_DIM)?;
-                rt.linear_bf16(&self.x_norm_bf16, &lw.k_w, None, &mut self.k_bf16, h, HIDDEN, KV_DIM)?;
-                rt.linear_bf16(&self.x_norm_bf16, &lw.v_w, None, &mut self.v_bf16, h, HIDDEN, KV_DIM)?;
-
-                // MQA 8:1 Tensor-Core Attention (ZERO Q/K/O transposes!):
-                // Q [H*8, 256] @ K_joint[seq_k, 256]^T -> Softmax -> P [H*8, seq_k] @ V_joint_t[256, seq_k]^T
-                kernels.bf16_to_f32_cuda(&self.q_bf16, &mut self.q_shd, h * Q_DIM).map_err(map_k)?;
-                kernels.rope_fp32_inplace_cuda(&mut self.q_shd, h, NUM_HEADS, HEAD_DIM, self.prefix_len, ROPE_THETA).map_err(map_k)?;
-                kernels.f32_to_bf16_cuda(&self.q_shd, &mut self.q_bf16, h * Q_DIM).map_err(map_k)?;
-
-                kernels.bf16_to_f32_cuda(&self.k_bf16, &mut self.k_exp, h * KV_DIM).map_err(map_k)?;
-                kernels.rope_fp32_inplace_cuda(&mut self.k_exp, h, NUM_KV_HEADS, HEAD_DIM, self.prefix_len, ROPE_THETA).map_err(map_k)?;
-                kernels.f32_to_bf16_offset_cuda(&self.k_exp, &mut self.k_joint_bf16[l], kv_off, h * KV_DIM).map_err(map_k)?;
-
-                kernels.transpose_write_bf16_cols_cuda(
-                    &self.v_bf16,
+                // 1 fused QKV GEMM + 1 fused split/RoPE(Q,K)/transpose(V) launch!
+                rt.linear_bf16(&self.x_norm_bf16, &lw.qkv_w, None, &mut self.qkv_bf16, h, HIDDEN, QKV_DIM)?;
+                kernels.qkv_split_rope_mqa_bf16_cuda(
+                    &self.qkv_bf16,
+                    &mut self.q_bf16,
+                    &mut self.k_joint_bf16[l],
                     &mut self.v_joint_t_bf16[l],
                     h,
-                    KV_DIM,
-                    seq_k,
+                    NUM_HEADS,
+                    HEAD_DIM,
                     self.prefix_len,
+                    ROPE_THETA,
                 ).map_err(map_k)?;
 
                 let m_q = h * NUM_HEADS;
@@ -381,11 +364,10 @@ pub mod cuda_expert {
                 rt.linear_bf16(&self.attn_bf16, &lw.o_w, None, &mut self.o_bf16, h, Q_DIM, HIDDEN)?;
                 kernels.gated_add_bf16_to_f32_inplace_cuda(&mut self.x, &self.o_bf16, in_mod, h, HIDDEN).map_err(map_k)?;
 
-                // GeGLU MLP with AdaRMSNorm
+                // 1 fused Gate+Up GEMM + packed GeGLU!
                 kernels.adarms_norm_f32_to_bf16_cuda(&self.x, post_mod, &mut self.x_norm_bf16, h, HIDDEN, RMS_EPS).map_err(map_k)?;
-                rt.linear_bf16(&self.x_norm_bf16, &lw.gate_w, None, &mut self.mlp_gate, h, HIDDEN, FFN)?;
-                rt.linear_bf16(&self.x_norm_bf16, &lw.up_w, None, &mut self.mlp_up, h, HIDDEN, FFN)?;
-                kernels.geglu_bf16_fp32acc_cuda(&self.mlp_gate, &self.mlp_up, &mut self.mlp_act, h * FFN).map_err(map_k)?;
+                rt.linear_bf16(&self.x_norm_bf16, &lw.gate_up_w, None, &mut self.mlp_gate_up, h, HIDDEN, 2 * FFN)?;
+                kernels.geglu_packed_bf16_fp32acc_cuda(&self.mlp_gate_up, &mut self.mlp_act, h, FFN).map_err(map_k)?;
                 rt.linear_bf16(&self.mlp_act, &lw.down_w, None, &mut self.mlp_out, h, FFN, HIDDEN)?;
                 kernels.gated_add_bf16_to_f32_inplace_cuda(&mut self.x, &self.mlp_out, post_mod, h, HIDDEN).map_err(map_k)?;
             }

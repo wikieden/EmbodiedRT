@@ -176,16 +176,23 @@ pub mod cuda_flow {
         }
     }
 
+    enum ExpertAttnWeights {
+        Cross {
+            q_proj_bf16: CudaSlice<half::bf16>,
+            k_proj_bf16: CudaSlice<half::bf16>,
+            v_proj_bf16: CudaSlice<half::bf16>,
+        },
+        SelfFused {
+            qkv_proj_bf16: CudaSlice<half::bf16>, // [q_dim + 2*kv_dim, hidden] = [1600, 720]
+        },
+    }
+
     struct ExpertLayerWeights {
-        is_cross_attn: bool,
         input_norm: CudaSlice<f32>,
-        q_proj_bf16: CudaSlice<half::bf16>,
-        k_proj_bf16: CudaSlice<half::bf16>,
-        v_proj_bf16: CudaSlice<half::bf16>,
+        attn: ExpertAttnWeights,
         o_proj_bf16: CudaSlice<half::bf16>,
         post_norm: CudaSlice<f32>,
-        gate_proj_bf16: CudaSlice<half::bf16>,
-        up_proj_bf16: CudaSlice<half::bf16>,
+        gate_up_proj_bf16: CudaSlice<half::bf16>, // [2*mlp_dim, hidden] = [4096, 720]
         down_proj_bf16: CudaSlice<half::bf16>,
     }
 
@@ -210,34 +217,21 @@ pub mod cuda_flow {
         action_out_b: CudaSlice<f32>,
         final_norm: CudaSlice<f32>,
         layers: Vec<ExpertLayerWeights>,
-        // Pre-projected frozen VLM KV slots for all 8 odd cross-attention layers (zero work in ODE loop).
-        frozen_cross_k_hsd: Vec<CudaSlice<f32>>,
-        frozen_cross_v_hsd: Vec<CudaSlice<f32>>,
+        // Pre-projected frozen VLM KV slots for all 8 odd cross-attention layers (`[prefix_len, 320]` BF16, zero-transpose!).
+        frozen_cross_k_bf16: Vec<CudaSlice<half::bf16>>,
+        frozen_cross_v_bf16: Vec<CudaSlice<half::bf16>>,
         // Pre-allocated hot-loop scratch buffers (FP32 + BF16, zero runtime cudaMalloc).
         x_act: CudaSlice<f32>,
         h_buf: CudaSlice<f32>,
         norm_buf: CudaSlice<f32>,
         norm_bf16: CudaSlice<half::bf16>,
         q_bf16: CudaSlice<half::bf16>,
-        k_bf16: CudaSlice<half::bf16>,
-        v_bf16: CudaSlice<half::bf16>,
-        q_shd: CudaSlice<f32>,
-        k_shd: CudaSlice<f32>,
-        v_shd: CudaSlice<f32>,
-        q_hsd: CudaSlice<f32>,
-        k_hsd: CudaSlice<f32>,
-        v_hsd: CudaSlice<f32>,
+        qkv_bf16: CudaSlice<half::bf16>,
         k_cross_bf16_in: CudaSlice<half::bf16>,
         v_cross_bf16_in: CudaSlice<half::bf16>,
-        k_cross_bf16_out: CudaSlice<half::bf16>,
-        v_cross_bf16_out: CudaSlice<half::bf16>,
-        k_cross_shd: CudaSlice<f32>,
-        v_cross_shd: CudaSlice<f32>,
-        attn_hsd: CudaSlice<f32>,
         attn_shd_bf16: CudaSlice<half::bf16>,
         attn_out_bf16: CudaSlice<half::bf16>,
-        mlp_gate_bf16: CudaSlice<half::bf16>,
-        mlp_up_bf16: CudaSlice<half::bf16>,
+        mlp_gate_up_bf16: CudaSlice<half::bf16>,
         mlp_act_bf16: CudaSlice<half::bf16>,
         mlp_out_bf16: CudaSlice<half::bf16>,
         vel_out: CudaSlice<f32>,
@@ -268,16 +262,29 @@ pub mod cuda_flow {
             let mut layers = Vec::with_capacity(16);
             for l in 0..16 {
                 let p = format!("model.vlm_with_expert.lm_expert.layers.{l}");
+                let attn = if l % 2 == 1 {
+                    ExpertAttnWeights::Cross {
+                        q_proj_bf16: up_bf16(&format!("{p}.self_attn.q_proj.weight"))?,
+                        k_proj_bf16: up_bf16(&format!("{p}.self_attn.k_proj.weight"))?,
+                        v_proj_bf16: up_bf16(&format!("{p}.self_attn.v_proj.weight"))?,
+                    }
+                } else {
+                    let (qw, kw, vw) = (
+                        format!("{p}.self_attn.q_proj.weight"),
+                        format!("{p}.self_attn.k_proj.weight"),
+                        format!("{p}.self_attn.v_proj.weight"),
+                    );
+                    ExpertAttnWeights::SelfFused {
+                        qkv_proj_bf16: archive.upload_concat_bf16(&[&qw, &kw, &vw], rt).map_err(|e| e.to_string())?,
+                    }
+                };
+                let (gw, uw) = (format!("{p}.mlp.gate_proj.weight"), format!("{p}.mlp.up_proj.weight"));
                 layers.push(ExpertLayerWeights {
-                    is_cross_attn: l % 2 == 1,
                     input_norm: up_f32(&format!("{p}.input_layernorm.weight"))?,
-                    q_proj_bf16: up_bf16(&format!("{p}.self_attn.q_proj.weight"))?,
-                    k_proj_bf16: up_bf16(&format!("{p}.self_attn.k_proj.weight"))?,
-                    v_proj_bf16: up_bf16(&format!("{p}.self_attn.v_proj.weight"))?,
+                    attn,
                     o_proj_bf16: up_bf16(&format!("{p}.self_attn.o_proj.weight"))?,
                     post_norm: up_f32(&format!("{p}.post_attention_layernorm.weight"))?,
-                    gate_proj_bf16: up_bf16(&format!("{p}.mlp.gate_proj.weight"))?,
-                    up_proj_bf16: up_bf16(&format!("{p}.mlp.up_proj.weight"))?,
+                    gate_up_proj_bf16: archive.upload_concat_bf16(&[&gw, &uw], rt).map_err(|e| e.to_string())?,
                     down_proj_bf16: up_bf16(&format!("{p}.mlp.down_proj.weight"))?,
                 });
             }
@@ -286,11 +293,11 @@ pub mod cuda_flow {
             let alloc_f32 = |n: usize| s.alloc_zeros::<f32>(n).map_err(|e| e.to_string());
             let alloc_bf16 = |n: usize| s.alloc_zeros::<half::bf16>(n).map_err(|e| e.to_string());
 
-            let mut frozen_cross_k_hsd = Vec::with_capacity(8);
-            let mut frozen_cross_v_hsd = Vec::with_capacity(8);
+            let mut frozen_cross_k_bf16 = Vec::with_capacity(8);
+            let mut frozen_cross_v_bf16 = Vec::with_capacity(8);
             for _ in 0..8 {
-                frozen_cross_k_hsd.push(alloc_f32(prefix_len * kv_dim)?);
-                frozen_cross_v_hsd.push(alloc_f32(prefix_len * kv_dim)?);
+                frozen_cross_k_bf16.push(alloc_bf16(prefix_len * kv_dim)?);
+                frozen_cross_v_bf16.push(alloc_bf16(prefix_len * kv_dim)?);
             }
 
             Ok(Self {
@@ -308,32 +315,19 @@ pub mod cuda_flow {
                 action_out_b,
                 final_norm,
                 layers,
-                frozen_cross_k_hsd,
-                frozen_cross_v_hsd,
+                frozen_cross_k_bf16,
+                frozen_cross_v_bf16,
                 x_act: alloc_f32(horizon * action_dim)?,
                 h_buf: alloc_f32(horizon * hidden)?,
                 norm_buf: alloc_f32(horizon * hidden)?,
                 norm_bf16: alloc_bf16(horizon * hidden)?,
                 q_bf16: alloc_bf16(horizon * q_dim)?,
-                k_bf16: alloc_bf16(horizon * kv_dim)?,
-                v_bf16: alloc_bf16(horizon * kv_dim)?,
-                q_shd: alloc_f32(horizon * q_dim)?,
-                k_shd: alloc_f32(horizon * kv_dim)?,
-                v_shd: alloc_f32(horizon * kv_dim)?,
-                q_hsd: alloc_f32(horizon * q_dim)?,
-                k_hsd: alloc_f32(horizon * kv_dim)?,
-                v_hsd: alloc_f32(horizon * kv_dim)?,
+                qkv_bf16: alloc_bf16(horizon * (q_dim + 2 * kv_dim))?,
                 k_cross_bf16_in: alloc_bf16(prefix_len * kv_dim)?,
                 v_cross_bf16_in: alloc_bf16(prefix_len * kv_dim)?,
-                k_cross_bf16_out: alloc_bf16(prefix_len * kv_dim)?,
-                v_cross_bf16_out: alloc_bf16(prefix_len * kv_dim)?,
-                k_cross_shd: alloc_f32(prefix_len * kv_dim)?,
-                v_cross_shd: alloc_f32(prefix_len * kv_dim)?,
-                attn_hsd: alloc_f32(horizon * q_dim)?,
                 attn_shd_bf16: alloc_bf16(horizon * q_dim)?,
                 attn_out_bf16: alloc_bf16(horizon * hidden)?,
-                mlp_gate_bf16: alloc_bf16(horizon * mlp_dim)?,
-                mlp_up_bf16: alloc_bf16(horizon * mlp_dim)?,
+                mlp_gate_up_bf16: alloc_bf16(horizon * 2 * mlp_dim)?,
                 mlp_act_bf16: alloc_bf16(horizon * mlp_dim)?,
                 mlp_out_bf16: alloc_bf16(horizon * hidden)?,
                 vel_out: alloc_f32(horizon * action_dim)?,
@@ -341,7 +335,7 @@ pub mod cuda_flow {
             })
         }
 
-        /// Pre-projects one odd layer's frozen VLM KV (`cross_idx in 0..8`) into `frozen_cross_{k,v}_hsd`.
+        /// Pre-projects one odd layer's frozen VLM KV (`cross_idx in 0..8`) into `frozen_cross_{k,v}_bf16`.
         pub fn freeze_vlm_kv_layer(
             &mut self,
             rt: &CudaRuntime,
@@ -352,14 +346,16 @@ pub mod cuda_flow {
         ) -> Result<(), String> {
             let (pl, nkvh, hd) = (self.prefix_len, self.num_kv_heads, self.head_dim);
             let kv_dim = nkvh * hd;
-            let layer = &self.layers[cross_idx * 2 + 1];
+            let ExpertAttnWeights::Cross { k_proj_bf16, v_proj_bf16, .. } = &self.layers[cross_idx * 2 + 1].attn else {
+                return Err("expected cross-attn layer".into());
+            };
             kernels.f32_to_bf16_cuda(frozen_vlm_k, &mut self.k_cross_bf16_in, pl * kv_dim)?;
             kernels.f32_to_bf16_cuda(frozen_vlm_v, &mut self.v_cross_bf16_in, pl * kv_dim)?;
             rt.linear_bf16(
                 &self.k_cross_bf16_in,
-                &layer.k_proj_bf16,
+                k_proj_bf16,
                 None,
-                &mut self.k_cross_bf16_out,
+                &mut self.frozen_cross_k_bf16[cross_idx],
                 pl,
                 kv_dim,
                 kv_dim,
@@ -367,34 +363,18 @@ pub mod cuda_flow {
             .map_err(|e| e.to_string())?;
             rt.linear_bf16(
                 &self.v_cross_bf16_in,
-                &layer.v_proj_bf16,
+                v_proj_bf16,
                 None,
-                &mut self.v_cross_bf16_out,
+                &mut self.frozen_cross_v_bf16[cross_idx],
                 pl,
                 kv_dim,
                 kv_dim,
             )
             .map_err(|e| e.to_string())?;
-            kernels.bf16_to_f32_cuda(&self.k_cross_bf16_out, &mut self.k_cross_shd, pl * kv_dim)?;
-            kernels.bf16_to_f32_cuda(&self.v_cross_bf16_out, &mut self.v_cross_shd, pl * kv_dim)?;
-            kernels.transpose_shd_to_hsd_cuda(
-                &self.k_cross_shd,
-                &mut self.frozen_cross_k_hsd[cross_idx],
-                pl,
-                nkvh,
-                hd,
-            )?;
-            kernels.transpose_shd_to_hsd_cuda(
-                &self.v_cross_shd,
-                &mut self.frozen_cross_v_hsd[cross_idx],
-                pl,
-                nkvh,
-                hd,
-            )?;
             Ok(())
         }
 
-        /// Pre-projects and transposes frozen VLM KV once per frame (outside the 10-step ODE loop).
+        /// Pre-projects frozen VLM KV once per frame (outside the 10-step ODE loop).
         pub fn freeze_vlm_kv(
             &mut self,
             rt: &CudaRuntime,
@@ -409,46 +389,29 @@ pub mod cuda_flow {
 
             let mut cross_idx = 0usize;
             for layer in &self.layers {
-                if !layer.is_cross_attn {
-                    continue;
+                if let ExpertAttnWeights::Cross { k_proj_bf16, v_proj_bf16, .. } = &layer.attn {
+                    rt.linear_bf16(
+                        &self.k_cross_bf16_in,
+                        k_proj_bf16,
+                        None,
+                        &mut self.frozen_cross_k_bf16[cross_idx],
+                        pl,
+                        kv_dim,
+                        kv_dim,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    rt.linear_bf16(
+                        &self.v_cross_bf16_in,
+                        v_proj_bf16,
+                        None,
+                        &mut self.frozen_cross_v_bf16[cross_idx],
+                        pl,
+                        kv_dim,
+                        kv_dim,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    cross_idx += 1;
                 }
-                rt.linear_bf16(
-                    &self.k_cross_bf16_in,
-                    &layer.k_proj_bf16,
-                    None,
-                    &mut self.k_cross_bf16_out,
-                    pl,
-                    kv_dim,
-                    kv_dim,
-                )
-                .map_err(|e| e.to_string())?;
-                rt.linear_bf16(
-                    &self.v_cross_bf16_in,
-                    &layer.v_proj_bf16,
-                    None,
-                    &mut self.v_cross_bf16_out,
-                    pl,
-                    kv_dim,
-                    kv_dim,
-                )
-                .map_err(|e| e.to_string())?;
-                kernels.bf16_to_f32_cuda(&self.k_cross_bf16_out, &mut self.k_cross_shd, pl * kv_dim)?;
-                kernels.bf16_to_f32_cuda(&self.v_cross_bf16_out, &mut self.v_cross_shd, pl * kv_dim)?;
-                kernels.transpose_shd_to_hsd_cuda(
-                    &self.k_cross_shd,
-                    &mut self.frozen_cross_k_hsd[cross_idx],
-                    pl,
-                    nkvh,
-                    hd,
-                )?;
-                kernels.transpose_shd_to_hsd_cuda(
-                    &self.v_cross_shd,
-                    &mut self.frozen_cross_v_hsd[cross_idx],
-                    pl,
-                    nkvh,
-                    hd,
-                )?;
-                cross_idx += 1;
             }
             Ok(())
         }
@@ -485,79 +448,75 @@ pub mod cuda_flow {
                 )?;
 
                 let mut cross_idx = 0usize;
+                let qkv_dim = q_dim + 2 * kv_dim;
                 for layer in &self.layers {
                     kernels
                         .rmsnorm_f32_to_bf16_cuda(&self.h_buf, &layer.input_norm, &mut self.norm_bf16, h, d, 1e-5)
                         .map_err(map_k)?;
-                    rt.linear_bf16(&self.norm_bf16, &layer.q_proj_bf16, None, &mut self.q_bf16, h, d, q_dim)?;
-                    kernels
-                        .bf16_to_f32_cuda(&self.q_bf16, &mut self.q_shd, h * q_dim)
-                        .map_err(map_k)?;
 
-                    if layer.is_cross_attn {
-                        kernels
-                            .transpose_shd_to_hsd_cuda(&self.q_shd, &mut self.q_hsd, h, nh, hd)
-                            .map_err(map_k)?;
-                        kernels
-                            .sdpa_fp32_cuda(
-                                &self.q_hsd,
-                                &self.frozen_cross_k_hsd[cross_idx],
-                                &self.frozen_cross_v_hsd[cross_idx],
-                                &mut self.attn_hsd,
-                                nh,
-                                nkvh,
-                                h,
-                                pl,
-                                hd,
-                                pl,
-                                false,
-                            )
-                            .map_err(map_k)?;
-                        cross_idx += 1;
-                    } else {
-                        rt.linear_bf16(&self.norm_bf16, &layer.k_proj_bf16, None, &mut self.k_bf16, h, d, kv_dim)?;
-                        rt.linear_bf16(&self.norm_bf16, &layer.v_proj_bf16, None, &mut self.v_bf16, h, d, kv_dim)?;
-                        kernels
-                            .bf16_to_f32_cuda(&self.k_bf16, &mut self.k_shd, h * kv_dim)
-                            .map_err(map_k)?;
-                        kernels
-                            .bf16_to_f32_cuda(&self.v_bf16, &mut self.v_shd, h * kv_dim)
-                            .map_err(map_k)?;
-                        kernels
-                            .rope_fp32_inplace_cuda(&mut self.q_shd, h, nh, hd, 0, 10000.0)
-                            .map_err(map_k)?;
-                        kernels
-                            .rope_fp32_inplace_cuda(&mut self.k_shd, h, nkvh, hd, 0, 10000.0)
-                            .map_err(map_k)?;
-                        kernels
-                            .transpose_shd_to_hsd_cuda(&self.q_shd, &mut self.q_hsd, h, nh, hd)
-                            .map_err(map_k)?;
-                        kernels
-                            .transpose_shd_to_hsd_cuda(&self.k_shd, &mut self.k_hsd, h, nkvh, hd)
-                            .map_err(map_k)?;
-                        kernels
-                            .transpose_shd_to_hsd_cuda(&self.v_shd, &mut self.v_hsd, h, nkvh, hd)
-                            .map_err(map_k)?;
-                        kernels
-                            .sdpa_fp32_cuda(
-                                &self.q_hsd,
-                                &self.k_hsd,
-                                &self.v_hsd,
-                                &mut self.attn_hsd,
-                                nh,
-                                nkvh,
-                                h,
-                                h,
-                                hd,
-                                0,
-                                true,
-                            )
-                            .map_err(map_k)?;
+                    match &layer.attn {
+                        ExpertAttnWeights::Cross { q_proj_bf16, .. } => {
+                            rt.linear_bf16(&self.norm_bf16, q_proj_bf16, None, &mut self.q_bf16, h, d, q_dim)?;
+                            kernels
+                                .sdpa_flash_shd_bf16_cuda(
+                                    &self.q_bf16,
+                                    &self.frozen_cross_k_bf16[cross_idx],
+                                    &self.frozen_cross_v_bf16[cross_idx],
+                                    &mut self.attn_shd_bf16,
+                                    nh,
+                                    nkvh,
+                                    h,
+                                    pl,
+                                    hd,
+                                    q_dim,
+                                    kv_dim,
+                                    0,
+                                    kv_dim,
+                                    0,
+                                    false,
+                                )
+                                .map_err(map_k)?;
+                            cross_idx += 1;
+                        }
+                        ExpertAttnWeights::SelfFused { qkv_proj_bf16 } => {
+                            rt.linear_bf16(&self.norm_bf16, qkv_proj_bf16, None, &mut self.qkv_bf16, h, d, qkv_dim)?;
+                            kernels
+                                .rope_bf16_strided_inplace_cuda(&mut self.qkv_bf16, h, nh, hd, qkv_dim, 0, 0, 10000.0)
+                                .map_err(map_k)?;
+                            kernels
+                                .rope_bf16_strided_inplace_cuda(
+                                    &mut self.qkv_bf16,
+                                    h,
+                                    nkvh,
+                                    hd,
+                                    qkv_dim,
+                                    q_dim,
+                                    0,
+                                    10000.0,
+                                )
+                                .map_err(map_k)?;
+                            kernels
+                                .sdpa_flash_shd_bf16_cuda(
+                                    &self.qkv_bf16,
+                                    &self.qkv_bf16,
+                                    &self.qkv_bf16,
+                                    &mut self.attn_shd_bf16,
+                                    nh,
+                                    nkvh,
+                                    h,
+                                    h,
+                                    hd,
+                                    qkv_dim,
+                                    qkv_dim,
+                                    q_dim,
+                                    qkv_dim,
+                                    q_dim + kv_dim,
+                                    true,
+                                )
+                                .map_err(map_k)?;
+                        }
                     }
 
-                    kernels
-                        .transpose_hsd_f32_to_shd_bf16_cuda(&self.attn_hsd, &mut self.attn_shd_bf16, h, nh, hd)
-                        .map_err(map_k)?;
                     rt.linear_bf16(
                         &self.attn_shd_bf16,
                         &layer.o_proj_bf16,
@@ -571,22 +530,21 @@ pub mod cuda_flow {
                         .add_bf16_to_f32_inplace_cuda(&mut self.h_buf, &self.attn_out_bf16, h * d)
                         .map_err(map_k)?;
 
-                    // Fused SwiGLU MLP (BF16 Tensor Core GEMMs + FP32 internal SwiGLU/RMSNorm) + residual
+                    // Fused Gate+Up GEMM + packed SwiGLU MLP + residual
                     kernels
                         .rmsnorm_f32_to_bf16_cuda(&self.h_buf, &layer.post_norm, &mut self.norm_bf16, h, d, 1e-5)
                         .map_err(map_k)?;
                     rt.linear_bf16(
                         &self.norm_bf16,
-                        &layer.gate_proj_bf16,
+                        &layer.gate_up_proj_bf16,
                         None,
-                        &mut self.mlp_gate_bf16,
+                        &mut self.mlp_gate_up_bf16,
                         h,
                         d,
-                        mlp,
+                        2 * mlp,
                     )?;
-                    rt.linear_bf16(&self.norm_bf16, &layer.up_proj_bf16, None, &mut self.mlp_up_bf16, h, d, mlp)?;
                     kernels
-                        .swiglu_bf16_fp32acc_cuda(&self.mlp_gate_bf16, &self.mlp_up_bf16, &mut self.mlp_act_bf16, h * mlp)
+                        .swiglu_packed_bf16_fp32acc_cuda(&self.mlp_gate_up_bf16, &mut self.mlp_act_bf16, h, mlp)
                         .map_err(map_k)?;
                     rt.linear_bf16(
                         &self.mlp_act_bf16,

@@ -160,6 +160,24 @@ impl SafetensorsArchive {
             .map_err(|e| WeightError::Device(format!("clone_htod_bf16({name}): {e}")))?;
         Ok((shape, dev))
     }
+
+    /// Concatenates multiple tensors along axis 0 (e.g. `[q_w; k_w; v_w]` or `[gate_w; up_w]`)
+    /// and uploads once as contiguous BF16 for fused `CudaBlasLT` GEMM.
+    #[cfg(feature = "cuda-nvrtc")]
+    pub fn upload_concat_bf16(
+        &self,
+        names: &[&str],
+        rt: &ert_tensor::CudaRuntime,
+    ) -> Result<cudarc::driver::CudaSlice<bf16>, WeightError> {
+        let mut combined = Vec::new();
+        for &name in names {
+            let (_, host_f32) = self.load_f32(name)?;
+            combined.extend(host_f32.into_iter().map(bf16::from_f32));
+        }
+        rt.stream()
+            .clone_htod(&combined)
+            .map_err(|e| WeightError::Device(format!("clone_htod_concat_bf16: {e}")))
+    }
 }
 
 /// Multi-shard `.safetensors` directory archive (supports `GR00T-N1.7-3B`, `pi0.5`, `Motus 2.0`, `DreamZero`).
@@ -224,6 +242,23 @@ impl ShardedSafetensors {
         rt: &ert_tensor::CudaRuntime,
     ) -> Result<(Vec<usize>, cudarc::driver::CudaSlice<bf16>), WeightError> {
         self.shard_for(name)?.upload_bf16(name, rt)
+    }
+
+    /// Concatenates multiple tensors along axis 0 across shards and uploads as contiguous BF16.
+    #[cfg(feature = "cuda-nvrtc")]
+    pub fn upload_concat_bf16(
+        &self,
+        names: &[&str],
+        rt: &ert_tensor::CudaRuntime,
+    ) -> Result<cudarc::driver::CudaSlice<bf16>, WeightError> {
+        let mut combined = Vec::new();
+        for &name in names {
+            let (_, host_f32) = self.load_f32(name)?;
+            combined.extend(host_f32.into_iter().map(bf16::from_f32));
+        }
+        rt.stream()
+            .clone_htod(&combined)
+            .map_err(|e| WeightError::Device(format!("clone_htod_concat_bf16: {e}")))
     }
 
     /// Extracts one embodiment slice `[emb_id, in_dim, out_dim]` from a `CategorySpecificLinear`
