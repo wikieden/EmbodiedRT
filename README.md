@@ -1,8 +1,12 @@
 # EmbodiedRT
 
-> **Rust-First Deterministic Inference Engine for Embodied & Multimodal AI (VLA / WAM / Robotics)**
+> **Rust-First Deterministic Embodied Runtime for Real-Time Multimodal & Robotic AI (VLA / WAM / Edge Policies)**
 
-`EmbodiedRT` aims to bridge the gap between cloud LLM serving engines (`vLLM` / `SGLang`), static single-graph compilers (`TensorRT`), and Python research stacks (`LeRobot`):
+**Positioning — Embodied Runtime, NOT another GEMM/compiler wheel:**
+- **What `EmbodiedRT` IS**: The deterministic **Embodied Runtime** (control plane, zero-copy vision/KV/action-loop orchestrator, multi-service GPU+NPU scheduler, 50 Hz RTC action executor + watchdog, and train–infer parity gate) that turns foundation models into rock-solid real-time robot controllers.
+- **What `EmbodiedRT` is NOT**: We do **not** compete head-on with `TensorRT`, `FlashInfer`, `cuBLAS`, or `ONNX Runtime` by rewriting general-purpose graph compilers or GEMM libraries from scratch. Instead, `EmbodiedRT` treats them (plus NVIDIA `cutile-rs` / `CubeCL`) as **pluggable execution backends**, while owning the embodied-native runtime layer that none of them provide.
+
+`EmbodiedRT` bridges the gap between cloud LLM serving engines (`vLLM` / `SGLang`), static single-graph compilers (`TensorRT`), and Python research stacks (`LeRobot`):
 
 - **Deterministic First (Zero-GIL, Zero-GC, Zero-Malloc)**: Rust core runtime + static memory pool + CUDA Graph replay pool for rock-solid p99 control loops (20–50 Hz).
 - **Parity by Construction**: Unified train–infer preprocessing kernel + built-in layer-wise SNR (`> 30 dB`) and RL `Train–Infer KL` parity gates.

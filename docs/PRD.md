@@ -1,6 +1,7 @@
 # EmbodiedRT 产品需求文档（PRD v1.0）
 
-> 项目定位：**Rust-First 具身智能与多模态确定性推理引擎**
+> 项目定位：**Rust-First 具身智能确定性运行时（Embodied Runtime）**
+> 核心边界：**不重造底层图编译器与通用 GEMM 轮子**——把 TensorRT / `cutile-rs` / FlashInfer / ONNX Runtime 作为可插拔计算后端，专注做好具身机器人独有的**确定性控制面、异构三段图编排、多服务 GPU+NPU 排班、50 Hz RTC 异步动作闭环与训推一致性门禁**。
 > 目标仓库：`/Users/wiki/Documents/GitHub/EmbodiedRT`（拟开源协议：Apache-2.0）
 > 文档用途：作为新开 AGY 工程的核心需求基线，指导 Phase 1 MVP → Phase 3 v1.0 的研发、测试与验收。
 
