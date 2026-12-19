@@ -317,6 +317,212 @@ extern "C" __global__ void gelu_tanh_fp32_kernel(
     }
 }
 
+// Shared-memory K/V tiled FlashAttention for head_dim == 64:
+// 8 warps/block (256 threads) = 8 queries/block share 16 KB sK[32][64] + sV[32][64] tiles.
+// Cuts global K/V traffic by 8x on 1024x1024 SigLIP ViT while keeping Q/acc in pure scalar registers.
+extern "C" __global__ void sdpa_flash_d64_kernel(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    float* __restrict__ out,
+    int num_heads,
+    int num_kv_heads,
+    int seq_q,
+    int seq_k,
+    int prefix_len,
+    int is_causal
+) {
+    __shared__ float sK[32][64];
+    __shared__ float sV[32][64];
+
+    int h = blockIdx.y;
+    int q_block_start = blockIdx.x * 8;
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int qi = q_block_start + warp_id;
+    bool valid_q = (qi < seq_q);
+
+    int group_size = num_heads / num_kv_heads;
+    int kvh = h / group_size;
+    int q_offset = (seq_k > seq_q) ? (seq_k - seq_q) : 0;
+    int q_pos = q_offset + qi;
+    int k_limit = seq_k;
+    if (is_causal != 0) {
+        int lim = (q_pos + 1 > prefix_len) ? (q_pos + 1) : prefix_len;
+        if (lim < k_limit) k_limit = lim;
+    }
+    int block_k_limit = seq_k;
+    if (is_causal != 0) {
+        int max_q_pos = q_offset + q_block_start + 7;
+        int lim = (max_q_pos + 1 > prefix_len) ? (max_q_pos + 1) : prefix_len;
+        if (lim < block_k_limit) block_k_limit = lim;
+    }
+
+    int q_base = (h * seq_q + qi) * 64;
+    float q0 = valid_q ? __ldg(&q[q_base + lane]) : 0.0f;
+    float q1 = valid_q ? __ldg(&q[q_base + lane + 32]) : 0.0f;
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+    float max_score = -3.402823466e38f;
+    float sum_exp = 0.0f;
+    const float scale = 0.125f; // 1.0f / sqrtf(64.0f)
+
+    for (int k_start = 0; k_start < block_k_limit; k_start += 32) {
+        int tile_len = block_k_limit - k_start;
+        if (tile_len > 32) tile_len = 32;
+
+        // Cooperatively load 32 x 64 = 2048 floats of K and V (8 floats/thread, coalesced).
+        for (int idx = tid; idx < tile_len * 64; idx += 256) {
+            int row = idx >> 6;
+            int col = idx & 63;
+            int g_off = (kvh * seq_k + k_start + row) * 64 + col;
+            sK[row][col] = __ldg(&k[g_off]);
+            sV[row][col] = __ldg(&v[g_off]);
+        }
+        __syncthreads();
+
+        if (valid_q) {
+            int local_lim = k_limit - k_start;
+            if (local_lim > tile_len) local_lim = tile_len;
+            for (int j = 0; j < local_lim; ++j) {
+                float dot = q0 * sK[j][lane] + q1 * sK[j][lane + 32];
+                dot += __shfl_xor_sync(0xffffffff, dot, 16);
+                dot += __shfl_xor_sync(0xffffffff, dot, 8);
+                dot += __shfl_xor_sync(0xffffffff, dot, 4);
+                dot += __shfl_xor_sync(0xffffffff, dot, 2);
+                dot += __shfl_xor_sync(0xffffffff, dot, 1);
+                float score = dot * scale;
+
+                float v0 = sV[j][lane];
+                float v1 = sV[j][lane + 32];
+                if (score > max_score) {
+                    float rescale = (max_score > -1e30f) ? __expf(max_score - score) : 0.0f;
+                    sum_exp = sum_exp * rescale + 1.0f;
+                    a0 = a0 * rescale + v0;
+                    a1 = a1 * rescale + v1;
+                    max_score = score;
+                } else {
+                    float w = __expf(score - max_score);
+                    sum_exp += w;
+                    a0 += w * v0;
+                    a1 += w * v1;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (valid_q) {
+        float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+        out[q_base + lane] = a0 * inv_sum;
+        out[q_base + lane + 32] = a1 * inv_sum;
+    }
+}
+
+// Shared-memory K/V tiled FlashAttention for head_dim == 48 (NVIDIA GR00T N1.7 32-head x 48-dim DiT).
+// 8 warps/block (256 threads) = 8 queries/block share 12 KB sK[32][48] + sV[32][48] tiles.
+extern "C" __global__ void sdpa_flash_d48_kernel(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    float* __restrict__ out,
+    int num_heads,
+    int num_kv_heads,
+    int seq_q,
+    int seq_k,
+    int prefix_len,
+    int is_causal
+) {
+    __shared__ float sK[32][48];
+    __shared__ float sV[32][48];
+
+    int h = blockIdx.y;
+    int q_block_start = blockIdx.x * 8;
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int qi = q_block_start + warp_id;
+    bool valid_q = (qi < seq_q);
+    bool has_hi = (lane < 16);
+
+    int group_size = num_heads / num_kv_heads;
+    int kvh = h / group_size;
+    int q_offset = (seq_k > seq_q) ? (seq_k - seq_q) : 0;
+    int q_pos = q_offset + qi;
+    int k_limit = seq_k;
+    if (is_causal != 0) {
+        int lim = (q_pos + 1 > prefix_len) ? (q_pos + 1) : prefix_len;
+        if (lim < k_limit) k_limit = lim;
+    }
+    int block_k_limit = seq_k;
+    if (is_causal != 0) {
+        int max_q_pos = q_offset + q_block_start + 7;
+        int lim = (max_q_pos + 1 > prefix_len) ? (max_q_pos + 1) : prefix_len;
+        if (lim < block_k_limit) block_k_limit = lim;
+    }
+
+    int q_base = (h * seq_q + qi) * 48;
+    float q0 = valid_q ? __ldg(&q[q_base + lane]) : 0.0f;
+    float q1 = (valid_q && has_hi) ? __ldg(&q[q_base + lane + 32]) : 0.0f;
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+    float max_score = -3.402823466e38f;
+    float sum_exp = 0.0f;
+    const float scale = 0.144337567f; // 1.0f / sqrtf(48.0f)
+
+    for (int k_start = 0; k_start < block_k_limit; k_start += 32) {
+        int tile_len = block_k_limit - k_start;
+        if (tile_len > 32) tile_len = 32;
+
+        for (int idx = tid; idx < tile_len * 48; idx += 256) {
+            int row = idx / 48;
+            int col = idx % 48;
+            int g_off = (kvh * seq_k + k_start + row) * 48 + col;
+            sK[row][col] = __ldg(&k[g_off]);
+            sV[row][col] = __ldg(&v[g_off]);
+        }
+        __syncthreads();
+
+        if (valid_q) {
+            int local_lim = k_limit - k_start;
+            if (local_lim > tile_len) local_lim = tile_len;
+            for (int j = 0; j < local_lim; ++j) {
+                float dot = q0 * sK[j][lane];
+                if (has_hi) dot += q1 * sK[j][lane + 32];
+                dot += __shfl_xor_sync(0xffffffff, dot, 16);
+                dot += __shfl_xor_sync(0xffffffff, dot, 8);
+                dot += __shfl_xor_sync(0xffffffff, dot, 4);
+                dot += __shfl_xor_sync(0xffffffff, dot, 2);
+                dot += __shfl_xor_sync(0xffffffff, dot, 1);
+                float score = dot * scale;
+
+                float v0 = sV[j][lane];
+                float v1 = has_hi ? sV[j][lane + 32] : 0.0f;
+                if (score > max_score) {
+                    float rescale = (max_score > -1e30f) ? __expf(max_score - score) : 0.0f;
+                    sum_exp = sum_exp * rescale + 1.0f;
+                    a0 = a0 * rescale + v0;
+                    if (has_hi) a1 = a1 * rescale + v1;
+                    max_score = score;
+                } else {
+                    float w = __expf(score - max_score);
+                    sum_exp += w;
+                    a0 += w * v0;
+                    if (has_hi) a1 += w * v1;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (valid_q) {
+        float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+        out[q_base + lane] = a0 * inv_sum;
+        if (has_hi) out[q_base + lane + 32] = a1 * inv_sum;
+    }
+}
+
 // One warp (blockDim.x == 32) per (head, query_pos): ZERO __syncthreads(), ZERO shared memory,
 // 100% register Q/acc + warp-shuffle dot-product reduction (supports head_dim <= 256).
 extern "C" __global__ void sdpa_fp32_kernel(
@@ -346,6 +552,50 @@ extern "C" __global__ void sdpa_fp32_kernel(
     int lane = threadIdx.x;
     int q_base = idx * head_dim;
     float scale = rsqrtf((float)head_dim);
+
+    // Zero-spill pure-register fast path for head_dim == 48 (NVIDIA GR00T N1.7 32-head x 48-dim DiT).
+    if (head_dim == 48) {
+        bool has_hi = (lane < 16);
+        float q0 = __ldg(&q[q_base + lane]);
+        float q1 = has_hi ? __ldg(&q[q_base + lane + 32]) : 0.0f;
+        float a0 = 0.0f;
+        float a1 = 0.0f;
+        float max_score = -3.402823466e38f;
+        float sum_exp = 0.0f;
+        int k_limit = (is_causal != 0) ? ((q_pos + 1 > prefix_len ? q_pos + 1 : prefix_len)) : seq_k;
+        if (k_limit > seq_k) k_limit = seq_k;
+
+        for (int ki = 0; ki < k_limit; ++ki) {
+            int k_base = (kvh * seq_k + ki) * 48;
+            float dot = q0 * __ldg(&k[k_base + lane]);
+            if (has_hi) dot += q1 * __ldg(&k[k_base + lane + 32]);
+            dot += __shfl_xor_sync(0xffffffff, dot, 16);
+            dot += __shfl_xor_sync(0xffffffff, dot, 8);
+            dot += __shfl_xor_sync(0xffffffff, dot, 4);
+            dot += __shfl_xor_sync(0xffffffff, dot, 2);
+            dot += __shfl_xor_sync(0xffffffff, dot, 1);
+            float score = dot * scale;
+
+            float v0 = __ldg(&v[k_base + lane]);
+            float v1 = has_hi ? __ldg(&v[k_base + lane + 32]) : 0.0f;
+            if (score > max_score) {
+                float rescale = (max_score > -1e30f) ? __expf(max_score - score) : 0.0f;
+                sum_exp = sum_exp * rescale + 1.0f;
+                a0 = a0 * rescale + v0;
+                if (has_hi) a1 = a1 * rescale + v1;
+                max_score = score;
+            } else {
+                float w = __expf(score - max_score);
+                sum_exp += w;
+                a0 += w * v0;
+                if (has_hi) a1 += w * v1;
+            }
+        }
+        float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+        out[q_base + lane] = a0 * inv_sum;
+        if (has_hi) out[q_base + lane + 32] = a1 * inv_sum;
+        return;
+    }
 
     // Zero-spill pure-register fast path for head_dim == 64 (SmolVLA / GR00T N1.7 / pi0.5).
     if (head_dim == 64) {
@@ -603,6 +853,140 @@ extern "C" __global__ void transpose_hsd_f32_to_shd_bf16_kernel(
         out_bf16[(s * num_heads + h) * head_dim + d] = f32_to_bf16_rn(inp[idx]);
     }
 }
+
+// Non-overlapping 16x16 patch extraction: CHW [3, H, W] FP32 -> [grid_h*grid_w, 3*16*16] BF16.
+extern "C" __global__ void patch_im2col_16x16_f32_to_bf16_kernel(
+    const float* __restrict__ chw,
+    unsigned short* __restrict__ out_bf16,
+    int img_h,
+    int img_w
+) {
+    int grid_h = img_h / 16;
+    int grid_w = img_w / 16;
+    int patch_dim = 3 * 16 * 16;
+    int total = grid_h * grid_w * patch_dim;
+    int stride = gridDim.x * blockDim.x;
+    int plane = img_h * img_w;
+
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        int patch_id = idx / patch_dim;
+        int inner = idx % patch_dim;
+        int py = patch_id / grid_w;
+        int px = patch_id % grid_w;
+        int c = inner / 256;
+        int rem = inner % 256;
+        int ky = rem / 16;
+        int kx = rem % 16;
+        int iy = py * 16 + ky;
+        int ix = px * 16 + kx;
+        out_bf16[idx] = f32_to_bf16_rn(chw[c * plane + iy * img_w + ix]);
+    }
+}
+
+// 4x4 PixelShuffle for SmolVLM2 connector: [grid_h, grid_w, hidden] FP32 -> [(grid_h/4)*(grid_w/4), 16*hidden] BF16.
+extern "C" __global__ void pixel_shuffle_4x4_f32_to_bf16_kernel(
+    const float* __restrict__ inp,
+    unsigned short* __restrict__ out_bf16,
+    int grid_h,
+    int grid_w,
+    int hidden
+) {
+    int out_h = grid_h / 4;
+    int out_w = grid_w / 4;
+    int out_dim = 16 * hidden;
+    int total = out_h * out_w * out_dim;
+    int stride = gridDim.x * blockDim.x;
+
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        int out_tok = idx / out_dim;
+        int inner = idx % out_dim;
+        int oy = out_tok / out_w;
+        int ox = out_tok % out_w;
+        int sub = inner / hidden;
+        int d = inner % hidden;
+        int sy = sub / 4;
+        int sx = sub % 4;
+        int iy = oy * 4 + sy;
+        int ix = ox * 4 + sx;
+        out_bf16[idx] = f32_to_bf16_rn(inp[(iy * grid_w + ix) * hidden + d]);
+    }
+}
+
+// Fused two-pass FP32 LayerNorm -> BF16 output (for SigLIP ViT).
+extern "C" __global__ void layernorm_f32_to_bf16_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ gamma,
+    const float* __restrict__ beta,
+    unsigned short* __restrict__ out_bf16,
+    int hidden,
+    float eps
+) {
+    __shared__ float smem[32];
+    int row = blockIdx.x;
+    int base = row * hidden;
+
+    float local_sum = 0.0f;
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        local_sum += x[base + col];
+    }
+    float mean = block_reduce_sum_fp32(local_sum, smem) / (float)hidden;
+
+    float local_var = 0.0f;
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        float d = x[base + col] - mean;
+        local_var += d * d;
+    }
+    float inv_std = rsqrtf(block_reduce_sum_fp32(local_var, smem) / (float)hidden + eps);
+
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        float y = (x[base + col] - mean) * inv_std * gamma[col] + beta[col];
+        out_bf16[base + col] = f32_to_bf16_rn(y);
+    }
+}
+
+// Fused two-pass FP32 LayerNorm (no affine) -> BF16 output (for DiT blocks).
+extern "C" __global__ void layernorm_no_affine_f32_to_bf16_kernel(
+    const float* __restrict__ x,
+    unsigned short* __restrict__ out_bf16,
+    int hidden,
+    float eps
+) {
+    __shared__ float smem[32];
+    int row = blockIdx.x;
+    int base = row * hidden;
+
+    float local_sum = 0.0f;
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        local_sum += x[base + col];
+    }
+    float mean = block_reduce_sum_fp32(local_sum, smem) / (float)hidden;
+
+    float local_var = 0.0f;
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        float d = x[base + col] - mean;
+        local_var += d * d;
+    }
+    float inv_std = rsqrtf(block_reduce_sum_fp32(local_var, smem) / (float)hidden + eps);
+
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        out_bf16[base + col] = f32_to_bf16_rn((x[base + col] - mean) * inv_std);
+    }
+}
+
+// Fused GELU-tanh with BF16 I/O and FP32 internal math (for SigLIP ViT MLP).
+extern "C" __global__ void gelu_bf16_fp32acc_kernel(
+    const unsigned short* __restrict__ x,
+    unsigned short* __restrict__ out,
+    int n
+) {
+    int stride = gridDim.x * blockDim.x;
+    const float k = 0.7978845608f;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < n; idx += stride) {
+        float v = bf16_to_f32_val(x[idx]);
+        float inner = k * (v + 0.044715f * v * v * v);
+        out[idx] = f32_to_bf16_rn(0.5f * v * (1.0f + tanhf(inner)));
+    }
+}
 "#;
 
 /// Pre-compiled NVRTC CUDA kernel bundle bound to a shared `CudaContext` and `CudaStream`.
@@ -619,6 +1003,8 @@ pub struct CudaKernelContext {
     fn_swiglu: CudaFunction,
     fn_gelu: CudaFunction,
     fn_sdpa: CudaFunction,
+    fn_sdpa_flash_d64: CudaFunction,
+    fn_sdpa_flash_d48: CudaFunction,
     fn_add_inplace: CudaFunction,
     fn_shd_to_hsd: CudaFunction,
     fn_hsd_to_shd: CudaFunction,
@@ -628,6 +1014,11 @@ pub struct CudaKernelContext {
     fn_swiglu_bf16: CudaFunction,
     fn_add_bf16_to_f32: CudaFunction,
     fn_hsd_f32_to_shd_bf16: CudaFunction,
+    fn_patch_im2col_16: CudaFunction,
+    fn_pixel_shuffle_4: CudaFunction,
+    fn_layernorm_to_bf16: CudaFunction,
+    fn_layernorm_no_affine_to_bf16: CudaFunction,
+    fn_gelu_bf16: CudaFunction,
     dummy_f32: CudaSlice<f32>,
 }
 
@@ -657,6 +1048,8 @@ impl CudaKernelContext {
         let fn_swiglu = load("swiglu_fp32_kernel")?;
         let fn_gelu = load("gelu_tanh_fp32_kernel")?;
         let fn_sdpa = load("sdpa_fp32_kernel")?;
+        let fn_sdpa_flash_d64 = load("sdpa_flash_d64_kernel")?;
+        let fn_sdpa_flash_d48 = load("sdpa_flash_d48_kernel")?;
         let fn_add_inplace = load("add_inplace_fp32_kernel")?;
         let fn_shd_to_hsd = load("transpose_shd_to_hsd_kernel")?;
         let fn_hsd_to_shd = load("transpose_hsd_to_shd_kernel")?;
@@ -666,6 +1059,11 @@ impl CudaKernelContext {
         let fn_swiglu_bf16 = load("swiglu_bf16_fp32acc_kernel")?;
         let fn_add_bf16_to_f32 = load("add_bf16_to_f32_inplace_kernel")?;
         let fn_hsd_f32_to_shd_bf16 = load("transpose_hsd_f32_to_shd_bf16_kernel")?;
+        let fn_patch_im2col_16 = load("patch_im2col_16x16_f32_to_bf16_kernel")?;
+        let fn_pixel_shuffle_4 = load("pixel_shuffle_4x4_f32_to_bf16_kernel")?;
+        let fn_layernorm_to_bf16 = load("layernorm_f32_to_bf16_kernel")?;
+        let fn_layernorm_no_affine_to_bf16 = load("layernorm_no_affine_f32_to_bf16_kernel")?;
+        let fn_gelu_bf16 = load("gelu_bf16_fp32acc_kernel")?;
         let dummy_f32 = stream
             .alloc_zeros::<f32>(1)
             .map_err(|e| format!("alloc dummy_f32 failed: {e}"))?;
@@ -682,6 +1080,8 @@ impl CudaKernelContext {
             fn_swiglu,
             fn_gelu,
             fn_sdpa,
+            fn_sdpa_flash_d64,
+            fn_sdpa_flash_d48,
             fn_add_inplace,
             fn_shd_to_hsd,
             fn_hsd_to_shd,
@@ -691,6 +1091,11 @@ impl CudaKernelContext {
             fn_swiglu_bf16,
             fn_add_bf16_to_f32,
             fn_hsd_f32_to_shd_bf16,
+            fn_patch_im2col_16,
+            fn_pixel_shuffle_4,
+            fn_layernorm_to_bf16,
+            fn_layernorm_no_affine_to_bf16,
+            fn_gelu_bf16,
             dummy_f32,
         })
     }
@@ -995,8 +1400,6 @@ impl CudaKernelContext {
         prefix_len: usize,
         is_causal: bool,
     ) -> Result<(), String> {
-        let total = (num_heads * seq_q) as u32;
-        let launch_cfg = LaunchConfig { grid_dim: (total, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 };
         let (nh, nkvh, sq, sk, hd, pl, causal) = (
             num_heads as i32,
             num_kv_heads as i32,
@@ -1006,6 +1409,32 @@ impl CudaKernelContext {
             prefix_len as i32,
             if is_causal { 1i32 } else { 0i32 },
         );
+        // Dispatch to 8-warp shared-memory K/V tiled FlashAttention for head_dim == 64 or 48.
+        if head_dim == 64 || head_dim == 48 {
+            let q_blocks = (seq_q as u32).div_ceil(8);
+            let launch_cfg = LaunchConfig {
+                grid_dim: (q_blocks, num_heads as u32, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let func = if head_dim == 64 { &self.fn_sdpa_flash_d64 } else { &self.fn_sdpa_flash_d48 };
+            let mut b = self.stream.launch_builder(func);
+            b.arg(q)
+                .arg(k)
+                .arg(v)
+                .arg(out)
+                .arg(&nh)
+                .arg(&nkvh)
+                .arg(&sq)
+                .arg(&sk)
+                .arg(&pl)
+                .arg(&causal);
+            unsafe { b.launch(launch_cfg) }.map_err(|e| format!("launch sdpa_flash_d{head_dim} failed: {e}"))?;
+            return Ok(());
+        }
+
+        let total = (num_heads * seq_q) as u32;
+        let launch_cfg = LaunchConfig { grid_dim: (total, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 };
         let mut b = self.stream.launch_builder(&self.fn_sdpa);
         b.arg(q)
             .arg(k)
@@ -1180,6 +1609,103 @@ impl CudaKernelContext {
         let mut b = self.stream.launch_builder(&self.fn_hsd_f32_to_shd_bf16);
         b.arg(inp).arg(out_bf16).arg(&sl).arg(&nh).arg(&hd);
         unsafe { b.launch(launch_cfg) }.map_err(|e| format!("launch hsd_f32_to_shd_bf16 failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Extracts non-overlapping 16x16 patches from CHW FP32 image `[3, img_h, img_w]` into BF16 `[grid_h*grid_w, 768]`.
+    pub fn patch_im2col_16x16_f32_to_bf16_cuda(
+        &self,
+        chw: &CudaSlice<f32>,
+        out_bf16: &mut CudaSlice<half::bf16>,
+        img_h: usize,
+        img_w: usize,
+    ) -> Result<(), String> {
+        let total = ((img_h / 16) * (img_w / 16) * 768) as u32;
+        let grid = total.div_ceil(256).clamp(1, 65535);
+        let (ih, iw) = (img_h as i32, img_w as i32);
+        let launch_cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_patch_im2col_16);
+        b.arg(chw).arg(out_bf16).arg(&ih).arg(&iw);
+        unsafe { b.launch(launch_cfg) }.map_err(|e| format!("launch patch_im2col_16 failed: {e}"))?;
+        Ok(())
+    }
+
+    /// 4x4 PixelShuffle `[grid_h, grid_w, hidden]` FP32 -> `[(grid_h/4)*(grid_w/4), 16*hidden]` BF16.
+    pub fn pixel_shuffle_4x4_f32_to_bf16_cuda(
+        &self,
+        inp: &CudaSlice<f32>,
+        out_bf16: &mut CudaSlice<half::bf16>,
+        grid_h: usize,
+        grid_w: usize,
+        hidden: usize,
+    ) -> Result<(), String> {
+        let total = ((grid_h / 4) * (grid_w / 4) * 16 * hidden) as u32;
+        let grid = total.div_ceil(256).clamp(1, 65535);
+        let (gh, gw, hd) = (grid_h as i32, grid_w as i32, hidden as i32);
+        let launch_cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_pixel_shuffle_4);
+        b.arg(inp).arg(out_bf16).arg(&gh).arg(&gw).arg(&hd);
+        unsafe { b.launch(launch_cfg) }.map_err(|e| format!("launch pixel_shuffle_4 failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Fused two-pass FP32 LayerNorm -> BF16 output (for SigLIP ViT).
+    pub fn layernorm_f32_to_bf16_cuda(
+        &self,
+        x: &CudaSlice<f32>,
+        gamma: &CudaSlice<f32>,
+        beta: &CudaSlice<f32>,
+        out_bf16: &mut CudaSlice<half::bf16>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Result<(), String> {
+        let hidden_i = hidden as i32;
+        let launch_cfg = LaunchConfig {
+            grid_dim: (rows as u32, 1, 1),
+            block_dim: (NORM_BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut b = self.stream.launch_builder(&self.fn_layernorm_to_bf16);
+        b.arg(x).arg(gamma).arg(beta).arg(out_bf16).arg(&hidden_i).arg(&eps);
+        unsafe { b.launch(launch_cfg) }.map_err(|e| format!("launch layernorm_f32_to_bf16 failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Fused two-pass FP32 LayerNorm (without learned affine) -> BF16 output (for DiT blocks).
+    pub fn layernorm_no_affine_f32_to_bf16_cuda(
+        &self,
+        x: &CudaSlice<f32>,
+        out_bf16: &mut CudaSlice<half::bf16>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Result<(), String> {
+        let hidden_i = hidden as i32;
+        let launch_cfg = LaunchConfig {
+            grid_dim: (rows as u32, 1, 1),
+            block_dim: (NORM_BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut b = self.stream.launch_builder(&self.fn_layernorm_no_affine_to_bf16);
+        b.arg(x).arg(out_bf16).arg(&hidden_i).arg(&eps);
+        unsafe { b.launch(launch_cfg) }.map_err(|e| format!("launch layernorm_no_affine failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Fused GELU-tanh with BF16 I/O and FP32 internal math.
+    pub fn gelu_bf16_fp32acc_cuda(
+        &self,
+        x: &CudaSlice<half::bf16>,
+        out: &mut CudaSlice<half::bf16>,
+        n: usize,
+    ) -> Result<(), String> {
+        let grid = (n as u32).div_ceil(256).clamp(1, 65535);
+        let n_i = n as i32;
+        let launch_cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_gelu_bf16);
+        b.arg(x).arg(out).arg(&n_i);
+        unsafe { b.launch(launch_cfg) }.map_err(|e| format!("launch gelu_bf16 failed: {e}"))?;
         Ok(())
     }
 }

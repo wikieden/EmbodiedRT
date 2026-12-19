@@ -162,6 +162,126 @@ impl SafetensorsArchive {
     }
 }
 
+/// Multi-shard `.safetensors` directory archive (supports `GR00T-N1.7-3B`, `pi0.5`, `Motus 2.0`, `DreamZero`).
+pub struct ShardedSafetensors {
+    shards: Vec<SafetensorsArchive>,
+    index: std::collections::HashMap<String, usize>,
+}
+
+impl ShardedSafetensors {
+    /// Opens all `*.safetensors` files in `dir` (or a single `.safetensors` file).
+    pub fn from_dir(dir: impl AsRef<Path>) -> Result<Self, WeightError> {
+        let path = dir.as_ref();
+        let mut files = Vec::new();
+        if path.is_file() {
+            files.push(path.to_path_buf());
+        } else {
+            let entries = std::fs::read_dir(path).map_err(|e| WeightError::Io(e.to_string()))?;
+            for entry in entries {
+                let p = entry.map_err(|e| WeightError::Io(e.to_string()))?.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("safetensors") {
+                    files.push(p);
+                }
+            }
+            files.sort();
+        }
+        if files.is_empty() {
+            return Err(WeightError::Io(format!("no .safetensors files found in {}", path.display())));
+        }
+
+        let mut shards = Vec::with_capacity(files.len());
+        let mut index = std::collections::HashMap::new();
+        for (shard_idx, file) in files.iter().enumerate() {
+            let archive = SafetensorsArchive::from_file(file)?;
+            for meta in archive.list_tensors()? {
+                index.insert(meta.name, shard_idx);
+            }
+            shards.push(archive);
+        }
+        Ok(Self { shards, index })
+    }
+
+    pub fn num_tensors(&self) -> usize {
+        self.index.len()
+    }
+
+    fn shard_for(&self, name: &str) -> Result<&SafetensorsArchive, WeightError> {
+        let &idx = self
+            .index
+            .get(name)
+            .ok_or_else(|| WeightError::MissingTensor(name.to_string()))?;
+        Ok(&self.shards[idx])
+    }
+
+    pub fn load_f32(&self, name: &str) -> Result<(Vec<usize>, Vec<f32>), WeightError> {
+        self.shard_for(name)?.load_f32(name)
+    }
+
+    #[cfg(feature = "cuda-nvrtc")]
+    pub fn upload_bf16(
+        &self,
+        name: &str,
+        rt: &ert_tensor::CudaRuntime,
+    ) -> Result<(Vec<usize>, cudarc::driver::CudaSlice<bf16>), WeightError> {
+        self.shard_for(name)?.upload_bf16(name, rt)
+    }
+
+    /// Extracts one embodiment slice `[emb_id, in_dim, out_dim]` from a `CategorySpecificLinear`
+    /// tensor `[num_embodiments, in_dim, out_dim]` and transposes it to `[out_dim, in_dim]` BF16
+    /// for `CudaBlasLT::linear_bf16`.
+    #[cfg(feature = "cuda-nvrtc")]
+    pub fn upload_embodiment_linear_bf16(
+        &self,
+        name: &str,
+        emb_id: usize,
+        rt: &ert_tensor::CudaRuntime,
+    ) -> Result<cudarc::driver::CudaSlice<bf16>, WeightError> {
+        let (shape, data) = self.load_f32(name)?;
+        if shape.len() != 3 || emb_id >= shape[0] {
+            return Err(WeightError::ShapeMismatch {
+                name: name.to_string(),
+                expected: 3,
+                actual: shape.len(),
+            });
+        }
+        let (in_dim, out_dim) = (shape[1], shape[2]);
+        let base = emb_id * in_dim * out_dim;
+        let mut transposed = vec![bf16::from_f32(0.0); out_dim * in_dim];
+        for i in 0..in_dim {
+            for o in 0..out_dim {
+                transposed[o * in_dim + i] = bf16::from_f32(data[base + i * out_dim + o]);
+            }
+        }
+        rt.stream()
+            .clone_htod(&transposed)
+            .map_err(|e| WeightError::Device(format!("upload_embodiment_linear_bf16({name}): {e}")))
+    }
+
+    /// Extracts one embodiment bias slice `[emb_id, out_dim]` as BF16.
+    #[cfg(feature = "cuda-nvrtc")]
+    pub fn upload_embodiment_bias_bf16(
+        &self,
+        name: &str,
+        emb_id: usize,
+        rt: &ert_tensor::CudaRuntime,
+    ) -> Result<cudarc::driver::CudaSlice<bf16>, WeightError> {
+        let (shape, data) = self.load_f32(name)?;
+        if shape.len() != 2 || emb_id >= shape[0] {
+            return Err(WeightError::ShapeMismatch {
+                name: name.to_string(),
+                expected: 2,
+                actual: shape.len(),
+            });
+        }
+        let out_dim = shape[1];
+        let base = emb_id * out_dim;
+        let slice_bf16: Vec<bf16> = data[base..base + out_dim].iter().map(|&v| bf16::from_f32(v)).collect();
+        rt.stream()
+            .clone_htod(&slice_bf16)
+            .map_err(|e| WeightError::Device(format!("upload_embodiment_bias_bf16({name}): {e}")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

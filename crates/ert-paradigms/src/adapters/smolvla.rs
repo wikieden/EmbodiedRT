@@ -341,6 +341,59 @@ pub mod cuda_flow {
             })
         }
 
+        /// Pre-projects one odd layer's frozen VLM KV (`cross_idx in 0..8`) into `frozen_cross_{k,v}_hsd`.
+        pub fn freeze_vlm_kv_layer(
+            &mut self,
+            rt: &CudaRuntime,
+            kernels: &CudaKernelContext,
+            cross_idx: usize,
+            frozen_vlm_k: &CudaSlice<f32>,
+            frozen_vlm_v: &CudaSlice<f32>,
+        ) -> Result<(), String> {
+            let (pl, nkvh, hd) = (self.prefix_len, self.num_kv_heads, self.head_dim);
+            let kv_dim = nkvh * hd;
+            let layer = &self.layers[cross_idx * 2 + 1];
+            kernels.f32_to_bf16_cuda(frozen_vlm_k, &mut self.k_cross_bf16_in, pl * kv_dim)?;
+            kernels.f32_to_bf16_cuda(frozen_vlm_v, &mut self.v_cross_bf16_in, pl * kv_dim)?;
+            rt.linear_bf16(
+                &self.k_cross_bf16_in,
+                &layer.k_proj_bf16,
+                None,
+                &mut self.k_cross_bf16_out,
+                pl,
+                kv_dim,
+                kv_dim,
+            )
+            .map_err(|e| e.to_string())?;
+            rt.linear_bf16(
+                &self.v_cross_bf16_in,
+                &layer.v_proj_bf16,
+                None,
+                &mut self.v_cross_bf16_out,
+                pl,
+                kv_dim,
+                kv_dim,
+            )
+            .map_err(|e| e.to_string())?;
+            kernels.bf16_to_f32_cuda(&self.k_cross_bf16_out, &mut self.k_cross_shd, pl * kv_dim)?;
+            kernels.bf16_to_f32_cuda(&self.v_cross_bf16_out, &mut self.v_cross_shd, pl * kv_dim)?;
+            kernels.transpose_shd_to_hsd_cuda(
+                &self.k_cross_shd,
+                &mut self.frozen_cross_k_hsd[cross_idx],
+                pl,
+                nkvh,
+                hd,
+            )?;
+            kernels.transpose_shd_to_hsd_cuda(
+                &self.v_cross_shd,
+                &mut self.frozen_cross_v_hsd[cross_idx],
+                pl,
+                nkvh,
+                hd,
+            )?;
+            Ok(())
+        }
+
         /// Pre-projects and transposes frozen VLM KV once per frame (outside the 10-step ODE loop).
         pub fn freeze_vlm_kv(
             &mut self,

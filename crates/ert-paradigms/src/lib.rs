@@ -10,7 +10,7 @@ pub use adapter::{
     ObservationFrame, ParadigmKind,
 };
 pub use adapters::{GrootN17Adapter, Pi05Adapter, SmolVlaAdapter};
-pub use weights::{SafetensorsArchive, TensorMeta, WeightError};
+pub use weights::{SafetensorsArchive, ShardedSafetensors, TensorMeta, WeightError};
 
 use ert_kernels::{rmsnorm_fp32_acc, unified_preprocess_rgb_u8};
 use ert_kv::{FrozenKvWorkspace, RadixPrefixCache};
@@ -189,6 +189,121 @@ mod tests {
             "[REAL SmolVLA 16-Layer BF16 + CudaGraph] H={horizon}, prefix={prefix_len}, ode={ode_steps}: p50={:.2} ms, p99={:.2} ms, sample0={:.5}",
             ms_samples[iters / 2],
             ms_samples[(iters * 99) / 100],
+            out[0]
+        );
+    }
+
+    #[cfg(feature = "cuda-nvrtc")]
+    #[test]
+    fn cuda_smolvla_full_end_to_end_image_to_action() {
+        let Ok(path) = std::env::var("SMOLVLA_SAFETENSORS") else {
+            return;
+        };
+        use crate::adapters::smolvla_full::cuda::SmolVlaFullPipelineCuda;
+        use ert_kernels::CudaKernelContext;
+        use ert_tensor::CudaRuntime;
+
+        let rt = CudaRuntime::new(0).expect("CUDA init failed");
+        let kernels = CudaKernelContext::with_context_and_stream(rt.context().clone(), rt.stream().clone())
+            .expect("NVRTC init failed");
+        let archive = SafetensorsArchive::from_file(&path).expect("load model.safetensors failed");
+
+        let mut pipe = SmolVlaFullPipelineCuda::from_safetensors(&archive, &rt, &kernels, 480, 640)
+            .expect("SmolVlaFullPipelineCuda init failed");
+
+        let raw_cam: Vec<u8> = (0..480 * 640 * 3).map(|i| ((i * 17 + 13) % 256) as u8).collect();
+        let init_noise: Vec<f32> = (0..50 * 32).map(|i| ((i as f32) * 0.01).sin()).collect();
+
+        // Warmup
+        let (actions, _) = pipe
+            .infer_image_to_actions(&rt, &kernels, &raw_cam, &init_noise)
+            .expect("full e2e warmup failed");
+        assert_eq!(actions.len(), 50 * 32);
+        assert!(actions.iter().all(|v| v.is_finite()), "Full E2E SmolVLA output has NaN/Inf!");
+
+        // Timed end-to-end runs
+        let iters = 15;
+        let mut totals = Vec::with_capacity(iters);
+        let mut last_t = None;
+        for _ in 0..iters {
+            let (_, t) = pipe
+                .infer_image_to_actions(&rt, &kernels, &raw_cam, &init_noise)
+                .unwrap();
+            totals.push(t.total_ms);
+            last_t = Some(t);
+        }
+        totals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let lt = last_t.unwrap();
+        println!(
+            "[FULL E2E SmolVLA 450M Image->Action] total p50={:.2} ms, p99={:.2} ms | breakdown: preproc={:.2} ms, ViT+Conn={:.2} ms, VLM(16L)={:.2} ms, ExpertODE(16Lx10)={:.2} ms | action[0]={:.5}",
+            totals[iters / 2],
+            totals[iters - 1],
+            lt.preproc_ms,
+            lt.vit_connector_ms,
+            lt.vlm_prefill_ms,
+            lt.expert_ode_ms,
+            actions[0]
+        );
+    }
+
+    #[cfg(feature = "cuda-nvrtc")]
+    #[test]
+    fn cuda_groot_n17_real_32layer_dit_ode() {
+        let Ok(dir) = std::env::var("GROOT_N17_DIR") else {
+            return;
+        };
+        use crate::adapters::groot_n17::cuda_dit::GrootN17DitCuda;
+        use ert_kernels::CudaKernelContext;
+        use ert_tensor::CudaRuntime;
+
+        let rt = CudaRuntime::new(0).expect("CUDA init failed");
+        let kernels = CudaKernelContext::with_context_and_stream(rt.context().clone(), rt.stream().clone())
+            .expect("NVRTC init failed");
+
+        let t_load = std::time::Instant::now();
+        let archive = ShardedSafetensors::from_dir(&dir).expect("load GR00T-N1.7-3B sharded safetensors failed");
+        let (emb_id, horizon, prefix_len, ode_steps) = (0usize, 40usize, 128usize, 4usize);
+        let mut dit = GrootN17DitCuda::from_sharded_dir(&archive, &rt, emb_id, horizon, prefix_len)
+            .expect("GrootN17DitCuda init failed");
+        let load_s = t_load.elapsed().as_secs_f64();
+
+        let vlm_tokens: Vec<half::bf16> = (0..prefix_len * 2048)
+            .map(|i| half::bf16::from_f32(((i as f32) * 0.007).sin() * 0.25))
+            .collect();
+        let d_vlm = rt.stream().clone_htod(&vlm_tokens).unwrap();
+        let init_noise: Vec<f32> = (0..horizon * 132).map(|i| ((i as f32) * 0.01).sin()).collect();
+
+        // Pre-project frozen VLM K/V for all 16 even cross-attention layers once, then capture 32L x 4-step CudaGraph!
+        dit.freeze_vlm_tokens(&rt, &kernels, &d_vlm).expect("freeze_vlm_tokens failed");
+        let gkey = dit
+            .capture_ode_graph(&rt, &kernels, ode_steps)
+            .expect("GR00T N1.7 CudaGraph capture failed");
+
+        let out = dit
+            .replay_ode_graph(&rt, &gkey, &init_noise)
+            .expect("GR00T N1.7 CudaGraph replay failed");
+        assert_eq!(out.len(), horizon * 132);
+        assert!(out.iter().all(|v| v.is_finite()), "GR00T N1.7 output has NaN/Inf!");
+
+        if let Ok(dump_path) = std::env::var("GROOT_DUMP_OUT") {
+            let bytes: Vec<u8> = out.iter().flat_map(|v| v.to_le_bytes()).collect();
+            std::fs::write(&dump_path, &bytes).expect("write GROOT_DUMP_OUT failed");
+        }
+
+        let iters = 30;
+        let mut ms = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = std::time::Instant::now();
+            let _ = dit.replay_ode_graph(&rt, &gkey, &init_noise).unwrap();
+            ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "[REAL GR00T-N1.7-3B 32-Layer DiT BF16 + CudaGraph] load={:.2}s ({} tensors) | H={horizon}, D=132, prefix={prefix_len}, ode={ode_steps}: p50={:.2} ms, p99={:.2} ms, sample0={:.5}",
+            load_s,
+            archive.num_tensors(),
+            ms[iters / 2],
+            ms[(iters * 99) / 100],
             out[0]
         );
     }

@@ -6,6 +6,7 @@
 pub mod groot_n17;
 pub mod pi05;
 pub mod smolvla;
+pub mod smolvla_full;
 
 pub use groot_n17::GrootN17Adapter;
 pub use pi05::Pi05Adapter;

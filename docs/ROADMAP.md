@@ -22,7 +22,13 @@
   - Integrated `cudarc 0.19.10` in `ert-tensor` for `CudaMemoryArena` (256B aligned), `CudaStream` (dedicated non-blocking + `disable_event_tracking()`), `CudaBlasLT` (`linear_f32` / `matmul_f32`), and `CudaGraphPool` capture/replay (verified green on `thor57`);
   - Upgraded `ert-realtime` with `[H_max, D]` multi-DoF zero-alloc `MultiDofRtcQueue`, complete `CloudEdgeNormal ↔ LocalFallback → SafeDampedStop` damped-decay FSM, and `TelemetryRing`;
   - Completed `RollingKvWindow`, 128-bit zero-clone `ZeroClonePrefixCache`, and refcounted `PagedBlockTable` in `ert-kv`.
-- [ ] **M1.3 · `ert-paradigms` Real Weight Loading (`safetensors 0.8`)**: Wire `CudaBlasLT` GEMM + `ert-kernels` fused ops + `FrozenKvWorkspace` + ODE `CudaGraph` to run the latest **`SmolVLA`**, **`π0.5`**, and **NVIDIA `GR00T N1.7`** three-stage execution (ViT → Frozen VLM KV → Flow / DiT ODE) on `thor57`.
+- [x] **M1.3a · `ert-kernels` Transformer/Flow Ops & `safetensors 0.8` Loader**: Implemented NVRTC CUDA kernels (`RoPE`, `Softmax`, `AdaRMSNorm`, `SwiGLU`, `GELU`, tiled Shared-Memory FlashAttention `sdpa_flash_d64` / `sdpa_flash_d48`, ViT `patch_im2col_16x16` + `pixel_shuffle_4x4`, and fused BF16-IO/FP32-acc norms/activations) plus `SafetensorsArchive` & `ShardedSafetensors`.
+- [x] **M1.3b · P0 #1 `SmolVLA` (`lerobot/smolvla_base`, 450M) on `thor57`**:
+  - 16-layer Flow Action Expert (`H=50, prefix=64, 10 ODE steps`, Frozen KV + BF16 Tensor Core + single `CudaGraph`): **`p50 = 20.93 ms` / `p99 = 26.93 ms`** (**3.48× faster** than PyTorch 2.11 BF16 Eager `72.87 ms`), parity **`SNR = 54.50 dB`**, **`Cosine = 0.9999983`**.
+  - Full 450M End-to-End Image-to-Action (`480×640 u8` → SigLIP ViT 12L + Connector → SmolLM2 VLM 16L → Expert ODE 16L×10): **`p50 = 102.52 ms` / `p99 = 102.91 ms`** (`preproc = 0.09 ms`, `VLM = 3.97 ms`, `Expert ODE = 23.46 ms`).
+- [x] **M1.3c · P0 #2 NVIDIA `GR00T N1.7-3B` (`nvidia/GR00T-N1.7-3B`, 6.5 GB dual-shard) on `thor57`**:
+  - 32-layer DiT Flow Action Head (`H=40, D=132, prefix=128, 4 ODE steps`, 16 frozen VLM cross-attention layers + `sdpa_flash_d48` + single `CudaGraph`): **`p50 = 44.61 ms` / `p99 = 53.68 ms`** (**1.13× faster** than PyTorch 2.11 BF16 Eager `50.22 ms`, ~69% SM110 Tensor Core GEMM bound in `nsys`), parity **`SNR = 57.06 dB`**, **`Cosine = 0.9999990`**.
+- [ ] **M1.3d · P0 #3 `π0.5` (`openpi` / `lerobot/pi0_base`, ~3B) on `thor57`**: PaliGemma VLM Frozen KV + 18-layer Joint-Attention Flow Action Expert in single `CudaGraph`, verified against PyTorch BF16 reference (`SNR > 30 dB`).
 - [ ] **M1.4 · `ert-py` (`pyo3 0.30` + `maturin 1.16`)**: Expose the 6-line Python API (releasing GIL on `infer`), export the shared train–infer preprocessing kernel, and run `embodiedrt audit` against PyTorch BF16 reference (`SNR > 30 dB`).
 
 ---
