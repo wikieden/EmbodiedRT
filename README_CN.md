@@ -105,7 +105,17 @@ docker run --rm ghcr.io/wikieden/embodiedrt:0.1.0 audit
 
 > \* 多流 `.safetensors` 权重（`GR00T N1.7` 6.5 GB、`Motubrain 2.0 Nano` 16.68 GB）目前会先完整加载到统一内存，`v0.2` 的分片流式上传将把稳态内存占用降低 3–5×。
 > - `torch.compile` 在 Jetson Thor Blackwell `sm_110a` 上对 5 个模型均报错崩溃。
-> - **对比 LeRobot Async（`PolicyServer ↔ RobotClient`）**：在 `thor57` 同机实测中，EmbodiedRT 的零拷贝 `ShmCameraRing` + GPU 预处理（`0.05 ms`）+ `CudaGraph` 将 `SmolVLA 16L` 异步 RTT 从 `~42.0 ms`（本机 RPC/pickle + PyTorch 预处理 `2.01 ms` + PyTorch `BF16` Eager `40.0 ms`）压至 **`12.79 ms`（`FP8-Mixed`，快 3.28×）** / **`18.53 ms`（`BF16`，快 2.27×）**，将 `π0.5 18L` 从 `~63.5 ms` 压至 **`40.13 ms`（`BF16`，快 1.58×）**，且无 Python GIL/GC 抖动，自带 `300 ms` 看门狗与 `0.41 ms` `ACT` 本地兜底。
+### 3. EmbodiedRT Async RTC vs. Hugging Face LeRobot Async（`PolicyServer ↔ RobotClient`，`thor57` 同机实测）
+
+| 维度 | **EmbodiedRT 纯 Rust Async RTC** | **LeRobot Async（`PolicyServer ↔ RobotClient`）** | 差异与收益 |
+|---|---|---|---|
+| **同机传输 + 图像预处理**（`480×640→224×224`） | **`0.05 ms`**（`p99 0.06 ms`，零拷贝 `ShmCameraRing` + NVRTC GPU 融合核） | `2.01 ms`（`p99 2.90 ms`，本机 TCP/pickle + PyTorch CPU resize/H2D） | **快 38×**，零序列化拷贝 |
+| **`SmolVLA 16L` 异步单步 RTT** | **`12.79 ms`**（`FP8-Mixed`）/ **`18.53 ms`**（`BF16`） | `~42.0 ms`（`BF16` PyTorch Eager + 2.01 ms RPC/预处理） | **快 3.28×**（`FP8-Mixed`）/ **2.27×**（`BF16`） |
+| **`π0.5 18L` 异步单步 RTT** | **`40.13 ms`**（`BF16`, SNR `37.54 dB`） | `~63.5 ms`（`BF16` PyTorch Eager + 2.01 ms RPC/预处理） | **快 1.58×**（同精度 `BF16`） |
+| **控制循环运行时** | 纯 Rust，零 GIL/GC/运行时分配（混部 `p99` 抖动 `+1.6%`） | Python `threading.Thread` + `Queue`（GIL/GC 抖动，`π0.5` GPU 利用率仅 `3.3%`） | 真机 50 Hz 确定性 |
+| **超时兜底与视野安全** | 形式化 `H >= d + R + M` + `300 ms` 看门狗（`0.41 ms ACT` 本地兜底 → 阻尼急停） | 仅队列长度阈值（`chunk_size_threshold`），无本地兜底策略与急停 FSM | 断链/超时安全降级 |
+| **训推与 RL 门禁** | 共享 GPU 预处理核 + `SNR ≥ 30 dB` + GRPO/PPO `KL < 1e-3` 门禁 | 无内置门禁 | 自动拦截掉点 |
+
 > - **多服务 50 Hz 混部**：P0 `SmolVLA` 与后台 `44,209` 次 P2 GPU GEMM 并发执行，`p99` 抖动仅 **`+1.6%`**，0 丢帧，0 运行时分配；`ACT` 边缘兜底仅 **`0.41 ms` (`2440 Hz`)**。
 > - 完整瓶颈根因分析、GRPO/PPO RL 门禁数据与复现脚本见 [benchmarks/README.md](benchmarks/README.md)。
 
