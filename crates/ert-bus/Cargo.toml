@@ -1,0 +1,8 @@
+[package]
+name = "ert-bus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ert-tensor = { path = "../ert-tensor" }

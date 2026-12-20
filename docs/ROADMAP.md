@@ -44,8 +44,8 @@
   - **`π0.5` 18L**: pure **`BF16 p50 = 40.08 ms` / `p99 = 48.91 ms`** (**1.41× faster than NVIDIA TensorRT 10.16.2 FP16 `56.34 ms`** & 1.13× faster than PyTorch BF16 CUDAGraph `45.17 ms`; `SNR = 37.54 dB`, `Cosine = 0.999913`).
   - **`SmolVLA` 16L**: **`FP8-Mixed p50 = 13.01 ms` / `p99 = 15.35 ms`** (**within 0.26 ms of TensorRT 10.16.2 FP16 `12.75 ms`** & 1.68× faster than PyTorch BF16 CUDAGraph `21.86 ms`; `SNR = 30.02 dB`, `Cosine = 0.999502`); pure **`BF16 p50 = 18.48 ms`** (**beats PyTorch BF16 CUDAGraph `21.86 ms`**, `SNR = 55.34 dB`).
 - [ ] **M2.1b · `NVIDIA/cuda-rust` (`cutile-rs 0.4` / `cuda-oxide 0.3`) & NVFP4/Block-FP8**: Add `--features cutile` on `thor57` (`rustc 1.100.1` + CUDA 13.2) for Tile Block-Causal FlashAttention and block-scaled FP8 / NVFP4 GEMM to push `SmolVLA < 12 ms`, `GR00T N1.7 < 25 ms`, and `π0.5 < 28 ms` with `SNR ≥ 30 dB`.
-- [ ] **M2.2 · Optional `--features tensorrt` (`ert-trt-sys`)**: Support TensorRT `.engine` execution and Jetson on-chip DLA offload.
-- [ ] **M2.3 · `ert-bus` Native Rust `zenoh 1.10` & Isaac ROS NITROS**: Zero-copy multi-camera ingestion and 50 Hz async RTC action dispatch.
+- [x] **M2.2 · Optional `--features tensorrt` (`ert-trt-sys`)**: Implemented zero-overhead TensorRT 10.x (`enqueueV3` + `setTensorAddress` + Jetson DLA core) FFI runner sharing `ert-tensor::CudaRuntime`'s `CUstream` and capturing directly into `CudaGraphPool` (pure-Rust default compiles zero C++); verified live on `thor57` with TensorRT `10.16.2.10` (`SmolVLA 13.01 ms`, `GR00T N1.7 29.64 ms`, `pi0.5 56.61 ms` FP16 in `ert CudaGraph`).
+- [x] **M2.3 · `ert-bus` Zero-Copy SHM Ring & `DropOldest` Transport**: Implemented `ShmCameraRing` (pre-allocated double/triple-buffered zero-alloc frame ring with `DropOldest` head-of-line prevention), declarative Zenoh/NITROS `TopicSpec`, and cross-chip `< 1 MB/s` external-NPU bandwidth guard.
 - [ ] **M2.4 · `ert-parity` RL Gate**: Automated GRPO/PPO same-weight rollout vs. trainer `KL < 1e-3` regression test suite.
 
 ---

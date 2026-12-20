@@ -5,6 +5,8 @@ members = [
     "crates/ert-kernels",
     "crates/ert-kv",
     "crates/ert-parity",
+    "crates/ert-bus",
+    "crates/ert-trt-sys",
     "crates/ert-realtime",
     "crates/ert-orchestrator",
     "crates/ert-paradigms",
