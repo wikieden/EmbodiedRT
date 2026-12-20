@@ -34,7 +34,7 @@
 
 ---
 
-## Phase 2 · Blackwell Kernels, Multi-Service Co-Location & Offload
+## Phase 2 · Blackwell Kernels, Multi-Service Co-Location & P1 WAMs (Done)
 
 **Goal**: 3B VLA `p99 ≤ 55 ms` on Jetson Thor while co-located with NVIDIA Isaac ROS and ASR/TTS with zero dropped control frames.
 
@@ -63,13 +63,23 @@
 
 ---
 
-## Phase 3 · All Four Paradigms & v1.0 Open-Source Release
+## Phase 3 · Blackwell MXFP8, All Four Paradigms & v1.0 Open-Source Release
 
-**Goal**: 3B VLA `p99 ≤ 28 ms` on Jetson Thor, complete AR VLA / WAM / external-NPU heterogeneous orchestration, and publish v1.0 public benchmarks.
+**Goal**: Unlock native Blackwell group-32 `MXFP8` (`SNR ≥ 30 dB` on `π0.5 < 30 ms` and `Motubrain 2.0 Nano < 55 ms`), cover all 4 embodied paradigms (`Flow`, `AR`, `WAM`, `Edge`), validate multi-service co-location on Jetson Thor, and ship the reproducible `v1.0.0` open-source release.
 
-- [ ] **M3.1 · Remaining Paradigm Plugins & `GR00T 2` Day-1 Support**: **`OpenVLA-OFT`** / **`π0-FAST`** (EAGLE-3 speculative AR + parallel heads), **`Motus 2.0`** (MoT multi-expert + tactile + `RollingKvWindow` policy/simulator/value modes), **`DreamZero`** WAM (DiT step caching + Causal 3D VAE bypass), **NVIDIA `GR00T 2`** WAM day-1 plugin (multi-camera + tactile + bimanual action head), and `ACT` / `VLA-JEPA` edge fallback (`p99 ≤ 10 ms`).
-- [ ] **M3.2 · Cross-Chip Heterogeneous Scheduling**: Validate Jetson main GPU + external M.2 NPU / co-processor split (`< 1 MB/s` structured Zenoh protocol).
-- [ ] **M3.3 · Open-Source Release Suite**: Full benchmark leaderboard (vs. PyTorch Eager / LeRobot), Docker/Jetson images, GPU parity CI, and 4 real-robot/sim examples.
+- [ ] **M3.1a · Native Blackwell Group-32 `MXFP8` GEMM (`ert-tensor` / `ert-kernels --features cutile`)**:
+  - Integrate hardware block-scaled MXFP8 (`cublasLt` / `tcgen05` / `cutile-rs`) sharing `CudaRuntime`'s `CUstream` and `CudaGraphPool`.
+  - Directly load official `GensPI/Motubrain2.0-Nano-Base/model-mxfp8.safetensors` (10.34 GB) and block-32 quantized `π0.5`, clearing `SNR ≥ 30 dB` (upgrading per-tensor FP8 `27.37 dB` / `17.25 dB` to `≥ 30 dB`) with target latencies **`π0.5 < 30 ms`** and **`Motubrain 2.0 Nano < 55 ms`** on `thor57`.
+- [ ] **M3.1b · Remaining Paradigm Plugins & `GR00T 2` Day-1 Binding (`ert-paradigms`)**:
+  - **Autoregressive VLA**: `OpenVLA-OFT` / `π0-FAST` (parallel/speculative discrete action decoding wired to `ert-parity::evaluate_discrete_logits_rl_gate`).
+  - **Edge Small Fallback**: `ACT` (`p99 ≤ 10 ms` on `thor57`), wired directly into `ert-realtime`'s `LocalFallback` watchdog state.
+  - **Large WAM & Day-1 Reserve**: `DreamZero` (14B Wan-DiT with DiT step cache + VAE bypass) and `NVIDIA GR00T 2` real-weight binding upon official checkpoint release.
+- [ ] **M3.2 · Co-Located Multi-Service Soak & Cross-Chip Validation (`ert-orchestrator`, `ert-bus`, `ert-realtime`)**:
+  - Run a 10-minute 50 Hz closed-loop soak test on `thor57` co-locating P0 control (`SmolVLA` / `GR00T N1.7`) with P1/P2 background workloads (`cuVSLAM`/`nvblox` or synthetic GPU load), asserting `p99 jitter < 10%`, `0` dropped frames, and `cudaMalloc = 0`.
+  - Validate `ert-bus` zero-copy `ShmCameraRing` (`DropOldest`) + Zenoh cross-chip `< 1 MB/s` external-NPU split.
+- [ ] **M3.3 · `v1.0.0` Open-Source Release Suite (`benchmarks/`, `examples/`, `README.md`, CI)**:
+  - Publish reproducible `benchmarks/` scripts and public Jetson Thor leaderboard (all 5 real open-source checkpoints vs. NVIDIA TensorRT 10.16.2 & PyTorch 2.11, with explicit precision labels, `p50/p99`, `SNR`, and GRPO/PPO `KL` gate results).
+  - Ship Jetson Thor `Dockerfile`, 6-line Python (`ert-py`) & pure-Rust 50 Hz closed-loop `examples/`, dual-platform CI (macOS pure-Rust + Thor CUDA), and tag `v1.0.0`.
 
 ---
 
@@ -98,19 +108,19 @@ Assumes active development on local macOS (`Apple M5 Max` for fast pure-Rust + M
 | **Weeks 13–14** | **M2.4 & P1 WAM** | `ert-parity`, `ert-paradigms` | Automated GRPO/PPO RL same-weight `KL < 1e-3` gate; **P1 `Cosmos-Policy`** (`nvidia/Cosmos-Policy-*-Predict2-2B`) WAM adapter (`RollingKvWindow` + Causal VAE bypass) | RL gate catches injected drift; `Cosmos-Policy` runs `≥ 15–30 Hz` closed loop on `thor57` |
 | **Weeks 15–16** | **P1 MoT WAM** | `ert-paradigms`, `ert-orchestrator` | **P1 `Motus 2.0`** (`motus-robotics/*`) adapter: MoT joint-attention routing (Qwen3-VL + Wan 2.2 + Action + Tactile) with `Policy / Simulator / Value` mode masking | `Motus 2.0` Policy+Tactile runs `≥ 10–20 Hz` on P0 while Simulator/Value offloads cleanly to P2 |
 
-### Phase 3 · `GR00T 2` Day-1, Large WAMs & v1.0 Release (Weeks 17–24)
+### Phase 3 · Blackwell MXFP8, Remaining Paradigms & v1.0 Release (Weeks 17–24)
 
 | Window | Milestone | Primary Crates | Concrete Deliverables | Exit Gate (Pass/Fail) |
 |---|---|---|---|---|
-| **Weeks 17–19** | **M3.1a** | `ert-paradigms`, `ert-kernels` | **`GR00T 2`** Day-1 plugin (upon checkpoint release) + **P2 `DreamZero`** (14B Wan-DiT with DiT step/feature cache + NVFP4 `cutile-rs`) | 3B VLA `p99 ≤ 28 ms` on `thor57`; `DreamZero` 14B runs `≥ 7–15 Hz` within 122 GiB unified memory |
-| **Weeks 20–21** | **M3.1b** | `ert-paradigms` | **P2** long-tail VLA adapters: `OpenVLA-OFT`, `π0-FAST` (EAGLE-3 speculative decode), `X-VLA`, `WALL-OSS`, `GigaBrain-0.7`, `ACT` / `VLA-JEPA` | All 4 paradigms covered under unified `EmbodiedPolicy` + `ModelAdapter` contract |
-| **Week 22** | **M3.2** | `ert-orchestrator`, `ert-bus` | Cross-chip offload validation (Jetson Thor main GPU + external M.2 NPU / co-processor over Zenoh) | Cross-chip bandwidth strictly `< 1 MB/s` with zero P0 deadline misses |
-| **Weeks 23–24** | **M3.3** | `benchmarks/`, `examples/`, CI | Public benchmark leaderboard (vs. PyTorch Eager / LeRobot), Docker/Jetson Thor images, dual-hardware CI, and 4 real-robot/sim examples; tag `v1.0.0` | Reproducible benchmarks & one-command Thor deployment verified end-to-end |
+| **Weeks 17–18** | **M3.1a** | `ert-tensor`, `ert-kernels`, `ert-paradigms` | Hardware group-32 `MXFP8` GEMM (`cublasLt` / `cutile-rs`) loading real `Motubrain2.0-Nano/model-mxfp8.safetensors` & `π0.5` | `π0.5 < 30 ms` & `Motubrain 2.0 Nano < 55 ms` on `thor57` with `SNR ≥ 30 dB` |
+| **Weeks 19–20** | **M3.1b** | `ert-paradigms`, `ert-realtime` | AR VLA (`OpenVLA-OFT` / `π0-FAST`), Edge fallback (`ACT`, wired to watchdog `LocalFallback`), `DreamZero`, & `GR00T 2` Day-1 binding on release | All 4 paradigms covered under unified `ModelAdapter`; `ACT p99 ≤ 10 ms` |
+| **Weeks 21–22** | **M3.2** | `ert-orchestrator`, `ert-bus`, `ert-realtime` | 10-min 50 Hz co-located soak test on `thor57` + Zenoh cross-chip `< 1 MB/s` offload validation | P0 `p99 jitter < 10%`, `0` dropped frames, `cudaMalloc = 0`, `< 1 MB/s` cross-chip |
+| **Weeks 23–24** | **M3.3** | `benchmarks/`, `examples/`, CI | Public 5-model Thor leaderboard (vs. TensorRT 10.16.2 & PyTorch 2.11, precision-labeled), Thor `Dockerfile`, Rust/Python examples; tag `v1.0.0` | Reproducible benchmarks & one-command Thor deployment verified end-to-end |
 
 ---
 
 ## Critical Path & Risk Gates
 
-1. **Critical Path**: `M1.1b (cuda-nvrtc)` → `M1.2a (CudaMemoryArena + CudaGraph)` → `M1.3a (SDPA/RoPE/safetensors)` → `M1.3b (SmolVLA)` → `M1.3c (GR00T N1.7)` → `M2.1 (cutile-rs FP8/NVFP4)`.
-2. **Hard Scope Guard**: Never write custom dense GEMM kernels in Phase 1; use `CudaBlasLT` (`cudarc`) in Phase 1 and `cutile-rs` in Phase 2 so effort stays focused on embodied runtime wins (zero-copy preproc, KV freeze/rolling, ODE `CudaGraph`, RTC, and parity).
-3. **Weekly Cadence**: Every milestone closes with (a) `cargo test --workspace` + `cubecl-wgpu` green on Mac, (b) `cuda-nvrtc` / model parity + latency numbers recorded on `thor57`, and (c) zero regressions in `ert-parity` gates.
+1. **Completed Path (Phases 0–2)**: `M1.1–M1.4 (SmolVLA, GR00T N1.7, π0.5, ert-py)` → `M2.1a/b (Blackwell FP8 + cutile bridge)` → `M2.2/M2.3 (ert-trt-sys, ert-bus)` → `M2.4 (GRPO/PPO RL Gate)` → `P1 WAMs (real Cosmos-Policy-2B & Motubrain 2.0 Nano)`.
+2. **Active Phase 3 Path**: `M3.1a (Blackwell Group-32 MXFP8)` → `M3.1b (AR VLA + ACT Fallback)` → `M3.2 (Co-Located 50 Hz Soak)` → `M3.3 (v1.0.0 Public Release & Leaderboard)`.
+3. **Cadence & Verification**: Every milestone closes with (a) `cargo test --workspace` + `ert-cli demo / audit / plan` green on Mac, (b) `thor57` CUDA 13.2 real-weight latency & parity numbers recorded with explicit precision labels, and (c) zero regressions in `ert-parity` (`SNR ≥ 30 dB`, `Cosine ≥ 0.999`, RL `KL < 1e-3`).
