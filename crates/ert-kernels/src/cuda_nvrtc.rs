@@ -1313,6 +1313,108 @@ extern "C" __global__ void bf16_to_fp8_static_kernel(
     }
 }
 
+// Fast BF16 transpose `[S, row_stride]` (starting at `col_off`) -> `[H, S, D]` BF16 for Tensor-Core BMM Attention.
+extern "C" __global__ void transpose_shd_to_hsd_bf16_kernel(
+    const unsigned short* __restrict__ inp,
+    unsigned short* __restrict__ out,
+    int seq_len,
+    int num_heads,
+    int head_dim,
+    int row_stride,
+    int col_off
+) {
+    int total = seq_len * num_heads * head_dim;
+    int stride = gridDim.x * blockDim.x;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        int d = idx % head_dim;
+        int tmp = idx / head_dim;
+        int h = tmp % num_heads;
+        int s = tmp / num_heads;
+        out[(h * seq_len + s) * head_dim + d] = inp[s * row_stride + col_off + h * head_dim + d];
+    }
+}
+
+// Fast BF16 transpose `[H, S, D]` -> `[S, H, D]` BF16 (or FP8 E4M3 with static inv_scale!) for Tensor-Core BMM Attention.
+extern "C" __global__ void transpose_hsd_to_shd_bf16_kernel(
+    const unsigned short* __restrict__ inp,
+    unsigned short* __restrict__ out,
+    int seq_len,
+    int num_heads,
+    int head_dim
+) {
+    int total = seq_len * num_heads * head_dim;
+    int stride = gridDim.x * blockDim.x;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        int d = idx % head_dim;
+        int tmp = idx / head_dim;
+        int h = tmp % num_heads;
+        int s = tmp / num_heads;
+        out[(s * num_heads + h) * head_dim + d] = inp[(h * seq_len + s) * head_dim + d];
+    }
+}
+
+// Fused transpose `[H, S, D]` BF16 -> `[S, H, D]` FP8 E4M3 directly (saves 1 launch before FP8 o_proj!).
+extern "C" __global__ void transpose_hsd_bf16_to_shd_fp8_kernel(
+    const unsigned short* __restrict__ inp,
+    unsigned char* __restrict__ out_fp8,
+    int seq_len,
+    int num_heads,
+    int head_dim,
+    float inv_scale
+) {
+    int total = seq_len * num_heads * head_dim;
+    int stride = gridDim.x * blockDim.x;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        int d = idx % head_dim;
+        int tmp = idx / head_dim;
+        int h = tmp % num_heads;
+        int s = tmp / num_heads;
+        float v = bf16_to_f32_val(inp[(h * seq_len + s) * head_dim + d]);
+        out_fp8[(s * num_heads + h) * head_dim + d] = f32_to_fp8_e4m3_rn(v * inv_scale);
+    }
+}
+
+// Fused causal + scaled Softmax with BF16 I/O and FP32 acc on `[num_heads, seq_q, seq_k]`.
+extern "C" __global__ void softmax_causal_scaled_bf16_kernel(
+    const unsigned short* __restrict__ x,
+    unsigned short* __restrict__ out,
+    int seq_q,
+    int seq_k,
+    float scale,
+    int is_causal
+) {
+    __shared__ float smem[32];
+    int row = blockIdx.x;
+    int qi = row % seq_q;
+    int lim = (is_causal != 0) ? (qi + 1) : seq_k;
+    if (lim > seq_k) lim = seq_k;
+    int base = row * seq_k;
+
+    float local_max = -3.402823466e38f;
+    for (int col = threadIdx.x; col < lim; col += blockDim.x) {
+        float v = bf16_to_f32_val(x[base + col]) * scale;
+        local_max = fmaxf(local_max, v);
+    }
+    float row_max = block_reduce_max_fp32(local_max, smem);
+
+    float local_sum = 0.0f;
+    for (int col = threadIdx.x; col < lim; col += blockDim.x) {
+        float v = bf16_to_f32_val(x[base + col]) * scale;
+        local_sum += __expf(v - row_max);
+    }
+    float row_sum = block_reduce_sum_fp32(local_sum, smem);
+    float inv_sum = (row_sum > 0.0f) ? (1.0f / row_sum) : 0.0f;
+
+    for (int col = threadIdx.x; col < seq_k; col += blockDim.x) {
+        if (col < lim) {
+            float v = bf16_to_f32_val(x[base + col]) * scale;
+            out[base + col] = f32_to_bf16_rn(__expf(v - row_max) * inv_sum);
+        } else {
+            out[base + col] = 0;
+        }
+    }
+}
+
 // Fused FP32 LayerNorm (no affine) -> FP8 E4M3 directly (replaces 4 launches with 1 for GR00T N1.7!).
 extern "C" __global__ void layernorm_no_affine_f32_to_fp8_kernel(
     const float* __restrict__ x,
@@ -1883,6 +1985,10 @@ pub struct CudaKernelContext {
     fn_swiglu_packed_to_fp8: CudaFunction,
     fn_adarms_to_fp8: CudaFunction,
     fn_geglu_packed_to_fp8: CudaFunction,
+    fn_shd_to_hsd_bf16: CudaFunction,
+    fn_hsd_to_shd_bf16: CudaFunction,
+    fn_hsd_bf16_to_shd_fp8: CudaFunction,
+    fn_softmax_causal_bf16: CudaFunction,
     amax_scratch_i32: CudaSlice<i32>,
     dummy_f32: CudaSlice<f32>,
 }
@@ -1953,6 +2059,10 @@ impl CudaKernelContext {
         let fn_swiglu_packed_to_fp8 = load("swiglu_packed_bf16_to_fp8_kernel")?;
         let fn_adarms_to_fp8 = load("adarms_norm_f32_to_fp8_kernel")?;
         let fn_geglu_packed_to_fp8 = load("geglu_packed_bf16_to_fp8_kernel")?;
+        let fn_shd_to_hsd_bf16 = load("transpose_shd_to_hsd_bf16_kernel")?;
+        let fn_hsd_to_shd_bf16 = load("transpose_hsd_to_shd_bf16_kernel")?;
+        let fn_hsd_bf16_to_shd_fp8 = load("transpose_hsd_bf16_to_shd_fp8_kernel")?;
+        let fn_softmax_causal_bf16 = load("softmax_causal_scaled_bf16_kernel")?;
         let amax_scratch_i32 = stream
             .alloc_zeros::<i32>(1)
             .map_err(|e| format!("alloc amax_scratch_i32 failed: {e}"))?;
@@ -2012,6 +2122,10 @@ impl CudaKernelContext {
             fn_swiglu_packed_to_fp8,
             fn_adarms_to_fp8,
             fn_geglu_packed_to_fp8,
+            fn_shd_to_hsd_bf16,
+            fn_hsd_to_shd_bf16,
+            fn_hsd_bf16_to_shd_fp8,
+            fn_softmax_causal_bf16,
             amax_scratch_i32,
             dummy_f32,
         })
@@ -3065,6 +3179,89 @@ impl CudaKernelContext {
         let mut b = self.stream.launch_builder(&self.fn_geglu_packed_to_fp8);
         b.arg(gate_up).arg(out_fp8).arg(&r_i).arg(&f_i).arg(&inv_scale);
         unsafe { b.launch(cfg) }.map_err(|e| format!("launch geglu_packed_to_fp8 failed: {e}"))?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn transpose_shd_to_hsd_bf16_cuda(
+        &self,
+        inp: &CudaSlice<half::bf16>,
+        out: &mut CudaSlice<half::bf16>,
+        seq_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+        row_stride: usize,
+        col_off: usize,
+    ) -> Result<(), String> {
+        let total = (seq_len * num_heads * head_dim) as u32;
+        let grid = total.div_ceil(256).clamp(1, 1024);
+        let (sl, nh, hd, rs, co) = (
+            seq_len as i32,
+            num_heads as i32,
+            head_dim as i32,
+            row_stride as i32,
+            col_off as i32,
+        );
+        let cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_shd_to_hsd_bf16);
+        b.arg(inp).arg(out).arg(&sl).arg(&nh).arg(&hd).arg(&rs).arg(&co);
+        unsafe { b.launch(cfg) }.map_err(|e| format!("launch shd_to_hsd_bf16 failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn transpose_hsd_to_shd_bf16_cuda(
+        &self,
+        inp: &CudaSlice<half::bf16>,
+        out: &mut CudaSlice<half::bf16>,
+        seq_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<(), String> {
+        let total = (seq_len * num_heads * head_dim) as u32;
+        let grid = total.div_ceil(256).clamp(1, 1024);
+        let (sl, nh, hd) = (seq_len as i32, num_heads as i32, head_dim as i32);
+        let cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_hsd_to_shd_bf16);
+        b.arg(inp).arg(out).arg(&sl).arg(&nh).arg(&hd);
+        unsafe { b.launch(cfg) }.map_err(|e| format!("launch hsd_to_shd_bf16 failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn transpose_hsd_bf16_to_shd_fp8_cuda(
+        &self,
+        inp: &CudaSlice<half::bf16>,
+        out_fp8: &mut CudaSlice<u8>,
+        seq_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+        inv_scale: f32,
+    ) -> Result<(), String> {
+        let total = (seq_len * num_heads * head_dim) as u32;
+        let grid = total.div_ceil(256).clamp(1, 1024);
+        let (sl, nh, hd) = (seq_len as i32, num_heads as i32, head_dim as i32);
+        let cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_hsd_bf16_to_shd_fp8);
+        b.arg(inp).arg(out_fp8).arg(&sl).arg(&nh).arg(&hd).arg(&inv_scale);
+        unsafe { b.launch(cfg) }.map_err(|e| format!("launch hsd_bf16_to_shd_fp8 failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn softmax_causal_scaled_bf16_cuda(
+        &self,
+        x: &CudaSlice<half::bf16>,
+        out: &mut CudaSlice<half::bf16>,
+        num_heads: usize,
+        seq_q: usize,
+        seq_k: usize,
+        scale: f32,
+        is_causal: bool,
+    ) -> Result<(), String> {
+        let rows = (num_heads * seq_q) as u32;
+        let (sq, sk, c) = (seq_q as i32, seq_k as i32, if is_causal { 1i32 } else { 0i32 });
+        let cfg = LaunchConfig { grid_dim: (rows, 1, 1), block_dim: (NORM_BLOCK, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_softmax_causal_bf16);
+        b.arg(x).arg(out).arg(&sq).arg(&sk).arg(&scale).arg(&c);
+        unsafe { b.launch(cfg) }.map_err(|e| format!("launch softmax_causal_scaled_bf16 failed: {e}"))?;
         Ok(())
     }
 }

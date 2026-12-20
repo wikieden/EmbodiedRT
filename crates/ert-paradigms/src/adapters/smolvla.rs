@@ -231,6 +231,13 @@ pub mod cuda_flow {
         qkv_bf16: CudaSlice<half::bf16>,
         k_cross_bf16_in: CudaSlice<half::bf16>,
         v_cross_bf16_in: CudaSlice<half::bf16>,
+        k_cross_tmp_bf16: CudaSlice<half::bf16>,
+        q_hsd_bf16: CudaSlice<half::bf16>,
+        k_hsd_bf16: CudaSlice<half::bf16>,
+        v_hsd_bf16: CudaSlice<half::bf16>,
+        scores_bf16: CudaSlice<half::bf16>,
+        probs_bf16: CudaSlice<half::bf16>,
+        attn_hsd_bf16: CudaSlice<half::bf16>,
         attn_shd_bf16: CudaSlice<half::bf16>,
         attn_out_bf16: CudaSlice<half::bf16>,
         mlp_gate_up_bf16: CudaSlice<half::bf16>,
@@ -362,6 +369,13 @@ pub mod cuda_flow {
                 qkv_bf16: alloc_bf16(horizon * (q_dim + 2 * kv_dim))?,
                 k_cross_bf16_in: alloc_bf16(prefix_len * kv_dim)?,
                 v_cross_bf16_in: alloc_bf16(prefix_len * kv_dim)?,
+                k_cross_tmp_bf16: alloc_bf16(prefix_len * kv_dim)?,
+                q_hsd_bf16: alloc_bf16(horizon * q_dim)?,
+                k_hsd_bf16: alloc_bf16(horizon * kv_dim)?,
+                v_hsd_bf16: alloc_bf16(horizon * kv_dim)?,
+                scores_bf16: alloc_bf16(num_heads * horizon * prefix_len.max(horizon))?,
+                probs_bf16: alloc_bf16(num_heads * horizon * prefix_len.max(horizon))?,
+                attn_hsd_bf16: alloc_bf16(horizon * q_dim)?,
                 attn_shd_bf16: alloc_bf16(horizon * q_dim)?,
                 attn_out_bf16: alloc_bf16(horizon * hidden)?,
                 mlp_gate_up_bf16: alloc_bf16(horizon * 2 * mlp_dim)?,
@@ -395,22 +409,24 @@ pub mod cuda_flow {
                 &self.k_cross_bf16_in,
                 k_proj_bf16,
                 None,
-                &mut self.frozen_cross_k_bf16[cross_idx],
+                &mut self.k_cross_tmp_bf16,
                 pl,
                 kv_dim,
                 kv_dim,
             )
             .map_err(|e| e.to_string())?;
+            kernels.transpose_shd_to_hsd_bf16_cuda(&self.k_cross_tmp_bf16, &mut self.frozen_cross_k_bf16[cross_idx], pl, nkvh, hd, kv_dim, 0)?;
             rt.linear_bf16(
                 &self.v_cross_bf16_in,
                 v_proj_bf16,
                 None,
-                &mut self.frozen_cross_v_bf16[cross_idx],
+                &mut self.k_cross_tmp_bf16,
                 pl,
                 kv_dim,
                 kv_dim,
             )
             .map_err(|e| e.to_string())?;
+            kernels.transpose_shd_to_hsd_bf16_cuda(&self.k_cross_tmp_bf16, &mut self.frozen_cross_v_bf16[cross_idx], pl, nkvh, hd, kv_dim, 0)?;
             Ok(())
         }
 
@@ -434,22 +450,24 @@ pub mod cuda_flow {
                         &self.k_cross_bf16_in,
                         k_proj_bf16,
                         None,
-                        &mut self.frozen_cross_k_bf16[cross_idx],
+                        &mut self.k_cross_tmp_bf16,
                         pl,
                         kv_dim,
                         kv_dim,
                     )
                     .map_err(|e| e.to_string())?;
+                    kernels.transpose_shd_to_hsd_bf16_cuda(&self.k_cross_tmp_bf16, &mut self.frozen_cross_k_bf16[cross_idx], pl, nkvh, hd, kv_dim, 0)?;
                     rt.linear_bf16(
                         &self.v_cross_bf16_in,
                         v_proj_bf16,
                         None,
-                        &mut self.frozen_cross_v_bf16[cross_idx],
+                        &mut self.k_cross_tmp_bf16,
                         pl,
                         kv_dim,
                         kv_dim,
                     )
                     .map_err(|e| e.to_string())?;
+                    kernels.transpose_shd_to_hsd_bf16_cuda(&self.k_cross_tmp_bf16, &mut self.frozen_cross_v_bf16[cross_idx], pl, nkvh, hd, kv_dim, 0)?;
                     cross_idx += 1;
                 }
             }
@@ -500,6 +518,8 @@ pub mod cuda_flow {
                             .map_err(map_k)?;
                     }
 
+                    let gqa_m = (nh / nkvh) * h; // 3 * 50 = 150 Q rows per KV head!
+                    let attn_scale = 1.0_f32 / (hd as f32).sqrt();
                     match &layer.attn {
                         ExpertAttnWeights::Cross { q_proj, .. } => {
                             match q_proj {
@@ -516,25 +536,34 @@ pub mod cuda_flow {
                                     q_dim,
                                 )?,
                             }
-                            kernels
-                                .sdpa_flash_shd_bf16_cuda(
-                                    &self.q_bf16,
-                                    &self.frozen_cross_k_bf16[cross_idx],
-                                    &self.frozen_cross_v_bf16[cross_idx],
-                                    &mut self.attn_shd_bf16,
-                                    nh,
-                                    nkvh,
-                                    h,
-                                    pl,
-                                    hd,
-                                    q_dim,
-                                    kv_dim,
-                                    0,
-                                    kv_dim,
-                                    0,
-                                    false,
-                                )
-                                .map_err(map_k)?;
+                            kernels.transpose_shd_to_hsd_bf16_cuda(&self.q_bf16, &mut self.q_hsd_bf16, h, nh, hd, q_dim, 0).map_err(map_k)?;
+                            rt.bmm_bf16(
+                                &self.q_hsd_bf16,
+                                &self.frozen_cross_k_bf16[cross_idx],
+                                &mut self.scores_bf16,
+                                nkvh,
+                                gqa_m,
+                                hd,
+                                pl,
+                                true,
+                                (gqa_m * hd) as i64,
+                                (pl * hd) as i64,
+                                (gqa_m * pl) as i64,
+                            )?;
+                            kernels.softmax_causal_scaled_bf16_cuda(&self.scores_bf16, &mut self.probs_bf16, nh, h, pl, attn_scale, false).map_err(map_k)?;
+                            rt.bmm_bf16(
+                                &self.probs_bf16,
+                                &self.frozen_cross_v_bf16[cross_idx],
+                                &mut self.attn_hsd_bf16,
+                                nkvh,
+                                gqa_m,
+                                pl,
+                                hd,
+                                false,
+                                (gqa_m * pl) as i64,
+                                (pl * hd) as i64,
+                                (gqa_m * hd) as i64,
+                            )?;
                             cross_idx += 1;
                         }
                         ExpertAttnWeights::SelfFused { qkv_proj } => {
@@ -567,33 +596,47 @@ pub mod cuda_flow {
                                     10000.0,
                                 )
                                 .map_err(map_k)?;
-                            kernels
-                                .sdpa_flash_shd_bf16_cuda(
-                                    &self.qkv_bf16,
-                                    &self.qkv_bf16,
-                                    &self.qkv_bf16,
-                                    &mut self.attn_shd_bf16,
-                                    nh,
-                                    nkvh,
-                                    h,
-                                    h,
-                                    hd,
-                                    qkv_dim,
-                                    qkv_dim,
-                                    q_dim,
-                                    qkv_dim,
-                                    q_dim + kv_dim,
-                                    true,
-                                )
-                                .map_err(map_k)?;
+                            kernels.transpose_shd_to_hsd_bf16_cuda(&self.qkv_bf16, &mut self.q_hsd_bf16, h, nh, hd, qkv_dim, 0).map_err(map_k)?;
+                            kernels.transpose_shd_to_hsd_bf16_cuda(&self.qkv_bf16, &mut self.k_hsd_bf16, h, nkvh, hd, qkv_dim, q_dim).map_err(map_k)?;
+                            kernels.transpose_shd_to_hsd_bf16_cuda(&self.qkv_bf16, &mut self.v_hsd_bf16, h, nkvh, hd, qkv_dim, q_dim + kv_dim).map_err(map_k)?;
+                            rt.bmm_bf16(
+                                &self.q_hsd_bf16,
+                                &self.k_hsd_bf16,
+                                &mut self.scores_bf16,
+                                nkvh,
+                                gqa_m,
+                                hd,
+                                h,
+                                true,
+                                (gqa_m * hd) as i64,
+                                (h * hd) as i64,
+                                (gqa_m * h) as i64,
+                            )?;
+                            kernels.softmax_causal_scaled_bf16_cuda(&self.scores_bf16, &mut self.probs_bf16, nh, h, h, attn_scale, true).map_err(map_k)?;
+                            rt.bmm_bf16(
+                                &self.probs_bf16,
+                                &self.v_hsd_bf16,
+                                &mut self.attn_hsd_bf16,
+                                nkvh,
+                                gqa_m,
+                                h,
+                                hd,
+                                false,
+                                (gqa_m * h) as i64,
+                                (h * hd) as i64,
+                                (gqa_m * hd) as i64,
+                            )?;
                         }
                     }
 
                     match &layer.o_proj {
-                        LinearWeight::Bf16(w) => rt.linear_bf16(&self.attn_shd_bf16, w, None, &mut self.attn_out_bf16, h, q_dim, d)?,
+                        LinearWeight::Bf16(w) => {
+                            kernels.transpose_hsd_to_shd_bf16_cuda(&self.attn_hsd_bf16, &mut self.attn_shd_bf16, h, nh, hd).map_err(map_k)?;
+                            rt.linear_bf16(&self.attn_shd_bf16, w, None, &mut self.attn_out_bf16, h, q_dim, d)?;
+                        }
                         LinearWeight::Fp8(w) => {
                             kernels
-                                .bf16_to_fp8_static_cuda(&self.attn_shd_bf16, &mut self.fp8_scratch, h * q_dim, 28.0)
+                                .transpose_hsd_bf16_to_shd_fp8_cuda(&self.attn_hsd_bf16, &mut self.fp8_scratch, h, nh, hd, 28.0)
                                 .map_err(map_k)?;
                             rt.linear_fp8_e4m3(
                                 &self.fp8_scratch,

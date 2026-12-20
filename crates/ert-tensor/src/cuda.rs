@@ -3,7 +3,8 @@
 //! share one `CudaContext`, one `CudaStream`, and zero runtime `cudaMalloc`.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use cudarc::cublaslt::{result as lt_result, sys as lt_sys, CudaBlasLT, Matmul, MatmulConfig};
 use cudarc::driver::{sys, CudaContext, CudaGraph, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr, DevicePtrMut};
@@ -18,6 +19,18 @@ pub struct GraphBucketKey {
     pub ode_steps: usize,
 }
 
+/// Cache key for startup-autotuned `cublasLt` Blackwell SM110 algorithms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct AlgoKey {
+    /// 0 = BF16 linear, 1 = FP8-E4M3 linear, 2 = BF16 BMM (A @ B^T), 3 = BF16 BMM (A @ B)
+    kind: u8,
+    batch: usize,
+    m: usize,
+    k: usize,
+    n: usize,
+    has_bias: bool,
+}
+
 /// Unified CUDA runtime owning the single context, primary compute stream, and `CudaBlasLT`.
 pub struct CudaRuntime {
     ctx: Arc<CudaContext>,
@@ -25,7 +38,11 @@ pub struct CudaRuntime {
     blas_lt: CudaBlasLT,
     lt_handle: lt_sys::cublasLtHandle_t,
     lt_workspace: CudaSlice<u8>,
+    algo_cache: Mutex<HashMap<AlgoKey, lt_sys::cublasLtMatmulAlgo_t>>,
 }
+
+unsafe impl Send for CudaRuntime {}
+unsafe impl Sync for CudaRuntime {}
 
 impl Drop for CudaRuntime {
     fn drop(&mut self) {
@@ -59,7 +76,142 @@ impl CudaRuntime {
             blas_lt,
             lt_handle,
             lt_workspace,
+            algo_cache: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Selects and caches the fastest `cublasLt` algorithm on this GPU by timing up to 16
+    /// heuristic candidates once per unique shape (outside `CudaGraph` capture).
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn select_or_tune_algo(
+        &self,
+        key: AlgoKey,
+        desc: lt_sys::cublasLtMatmulDesc_t,
+        a_ptr: *const core::ffi::c_void,
+        a_layout: lt_sys::cublasLtMatrixLayout_t,
+        b_ptr: *const core::ffi::c_void,
+        b_layout: lt_sys::cublasLtMatrixLayout_t,
+        d_ptr: *mut core::ffi::c_void,
+        d_layout: lt_sys::cublasLtMatrixLayout_t,
+        ws_ptr: *mut core::ffi::c_void,
+        ws_size: usize,
+    ) -> Result<lt_sys::cublasLtMatmulAlgo_t, TensorError> {
+        if let Some(&cached) = self.algo_cache.lock().unwrap().get(&key) {
+            return Ok(cached);
+        }
+
+        let pref = lt_result::create_matmul_pref()
+            .map_err(|e| TensorError::CudaDriver(format!("create_pref: {e:?}")))?;
+        let _ = unsafe {
+            lt_result::set_matmul_pref_attribute(
+                pref,
+                lt_sys::cublasLtMatmulPreferenceAttributes_t::CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                &ws_size as *const _ as *const _,
+                core::mem::size_of_val(&ws_size),
+            )
+        };
+
+        const MAX_CANDS: usize = 16;
+        let mut results: [lt_sys::cublasLtMatmulHeuristicResult_t; MAX_CANDS] =
+            unsafe { core::mem::zeroed() };
+        let mut found: core::ffi::c_int = 0;
+        let st = unsafe {
+            lt_sys::cublasLtMatmulAlgoGetHeuristic(
+                self.lt_handle,
+                desc,
+                a_layout,
+                b_layout,
+                d_layout,
+                d_layout,
+                pref,
+                MAX_CANDS as core::ffi::c_int,
+                results.as_mut_ptr(),
+                &mut found,
+            )
+        };
+        let _ = unsafe { lt_result::destroy_matmul_pref(pref) };
+        if st != lt_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS || found <= 0 {
+            return Err(TensorError::CudaDriver(format!(
+                "cublasLtMatmulAlgoGetHeuristic failed: st={st:?}, found={found}, key={key:?}"
+            )));
+        }
+
+        let n_cands = (found as usize).min(MAX_CANDS);
+        let mut best_algo = results[0].algo;
+
+        // Only auto-tune when stream is NOT capturing (warmup runs before CudaGraph capture).
+        let mut cap_status = sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
+        let _ = unsafe { sys::cuStreamIsCapturing(self.compute_stream.cu_stream(), &mut cap_status) };
+        if cap_status == sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE && n_cands > 1 {
+            let alpha: f32 = 1.0;
+            let beta: f32 = 0.0;
+            let cu_s = self.compute_stream.cu_stream() as lt_sys::cudaStream_t;
+            let mut best_ns = u128::MAX;
+            for cand in results.iter().take(n_cands) {
+                if cand.state != lt_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+                    || cand.workspaceSize > ws_size
+                {
+                    continue;
+                }
+                // Warmup 1x
+                let s0 = unsafe {
+                    lt_sys::cublasLtMatmul(
+                        self.lt_handle,
+                        desc,
+                        &alpha as *const _ as *const _,
+                        a_ptr,
+                        a_layout,
+                        b_ptr,
+                        b_layout,
+                        &beta as *const _ as *const _,
+                        d_ptr as *const _,
+                        d_layout,
+                        d_ptr,
+                        d_layout,
+                        &cand.algo,
+                        ws_ptr,
+                        ws_size,
+                        cu_s,
+                    )
+                };
+                if s0 != lt_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                    continue;
+                }
+                let _ = self.compute_stream.synchronize();
+                let t0 = Instant::now();
+                for _ in 0..3 {
+                    let _ = unsafe {
+                        lt_sys::cublasLtMatmul(
+                            self.lt_handle,
+                            desc,
+                            &alpha as *const _ as *const _,
+                            a_ptr,
+                            a_layout,
+                            b_ptr,
+                            b_layout,
+                            &beta as *const _ as *const _,
+                            d_ptr as *const _,
+                            d_layout,
+                            d_ptr,
+                            d_layout,
+                            &cand.algo,
+                            ws_ptr,
+                            ws_size,
+                            cu_s,
+                        )
+                    };
+                }
+                let _ = self.compute_stream.synchronize();
+                let elapsed = t0.elapsed().as_nanos();
+                if elapsed < best_ns {
+                    best_ns = elapsed;
+                    best_algo = cand.algo;
+                }
+            }
+        }
+
+        self.algo_cache.lock().unwrap().insert(key, best_algo);
+        Ok(best_algo)
     }
 
     pub fn context(&self) -> &Arc<CudaContext> {
@@ -116,7 +268,7 @@ impl CudaRuntime {
             .map_err(|e| TensorError::CudaDriver(format!("CudaBlasLT::linear_f32: {e:?}")))
     }
 
-    /// Row-major BF16 Tensor Core `nn.Linear` via `CudaBlasLT` (`CUDA_R_16BF`, FP32 accumulation):
+    /// Row-major BF16 Tensor Core `nn.Linear` via auto-tuned `cublasLt` (`CUDA_R_16BF`, FP32 acc):
     /// `out[m, n] = x[m, k] @ weight[n, k]^T (+ bias[n])`.
     #[allow(clippy::too_many_arguments)]
     pub fn linear_bf16(
@@ -129,26 +281,119 @@ impl CudaRuntime {
         k: usize,
         n: usize,
     ) -> Result<(), TensorError> {
-        let cfg = MatmulConfig {
-            transa: true,
-            transb: false,
-            transc: false,
-            m: n as u64,
-            n: m as u64,
-            k: k as u64,
-            alpha: 1.0,
-            lda: k as i64,
-            ldb: k as i64,
-            beta: 0.0,
-            ldc: n as i64,
-            stride_a: None,
-            stride_b: None,
-            stride_c: None,
-            stride_bias: None,
-            batch_size: None,
+        let map_lt = |ctx: &str, e: cudarc::cublaslt::result::CublasError| {
+            TensorError::CudaDriver(format!("cublasLt BF16 {ctx}: {e:?}"))
         };
-        unsafe { self.blas_lt.matmul(cfg, weight, x, out, bias, None) }
-            .map_err(|e| TensorError::CudaDriver(format!("CudaBlasLT::linear_bf16: {e:?}")))
+        let stream = &self.compute_stream;
+        let (a_ptr, _ga) = weight.device_ptr(stream);
+        let (b_ptr, _gb) = x.device_ptr(stream);
+        let (d_ptr, _gd) = out.device_ptr_mut(stream);
+        let (ws_ptr, _gws) = self.lt_workspace.device_ptr(stream);
+        let ws_size = self.lt_workspace.len();
+
+        unsafe {
+            let desc = lt_result::create_matmul_desc(
+                lt_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                lt_sys::cudaDataType_t::CUDA_R_32F,
+            )
+            .map_err(|e| map_lt("create_matmul_desc", e))?;
+            let trans_a: i32 = 1; // CUBLAS_OP_T
+            let trans_b: i32 = 0; // CUBLAS_OP_N
+            let _ = lt_result::set_matmul_desc_attribute(
+                desc,
+                lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSA,
+                &trans_a as *const _ as *const _,
+                core::mem::size_of_val(&trans_a),
+            );
+            let _ = lt_result::set_matmul_desc_attribute(
+                desc,
+                lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSB,
+                &trans_b as *const _ as *const _,
+                core::mem::size_of_val(&trans_b),
+            );
+
+            let _bias_guard;
+            if let Some(b) = bias {
+                let (bp, bg) = b.device_ptr(stream);
+                _bias_guard = Some(bg);
+                let ep = lt_sys::cublasLtEpilogue_t::CUBLASLT_EPILOGUE_BIAS;
+                let bp_ptr = bp as *const core::ffi::c_void;
+                let b_dtype = lt_sys::cudaDataType_t::CUDA_R_16BF;
+                let _ = lt_result::set_matmul_desc_attribute(
+                    desc,
+                    lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_EPILOGUE,
+                    &ep as *const _ as *const _,
+                    core::mem::size_of_val(&ep),
+                );
+                let _ = lt_result::set_matmul_desc_attribute(
+                    desc,
+                    lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+                    &bp_ptr as *const _ as *const _,
+                    core::mem::size_of_val(&bp_ptr),
+                );
+                let _ = lt_result::set_matmul_desc_attribute(
+                    desc,
+                    lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE,
+                    &b_dtype as *const _ as *const _,
+                    core::mem::size_of_val(&b_dtype),
+                );
+            }
+
+            let a_layout = lt_result::create_matrix_layout(lt_sys::cudaDataType_t::CUDA_R_16BF, k as u64, n as u64, k as i64)
+                .map_err(|e| map_lt("a_layout", e))?;
+            let b_layout = lt_result::create_matrix_layout(lt_sys::cudaDataType_t::CUDA_R_16BF, k as u64, m as u64, k as i64)
+                .map_err(|e| map_lt("b_layout", e))?;
+            let d_layout = lt_result::create_matrix_layout(lt_sys::cudaDataType_t::CUDA_R_16BF, n as u64, m as u64, n as i64)
+                .map_err(|e| map_lt("d_layout", e))?;
+
+            let key = AlgoKey { kind: 0, batch: 1, m, k, n, has_bias: bias.is_some() };
+            let res = self
+                .select_or_tune_algo(
+                    key,
+                    desc,
+                    a_ptr as *const _,
+                    a_layout,
+                    b_ptr as *const _,
+                    b_layout,
+                    d_ptr as *mut _,
+                    d_layout,
+                    ws_ptr as *mut _,
+                    ws_size,
+                )
+                .and_then(|algo| {
+                    let alpha: f32 = 1.0;
+                    let beta: f32 = 0.0;
+                    let st = lt_sys::cublasLtMatmul(
+                        self.lt_handle,
+                        desc,
+                        &alpha as *const _ as *const _,
+                        a_ptr as *const _,
+                        a_layout,
+                        b_ptr as *const _,
+                        b_layout,
+                        &beta as *const _ as *const _,
+                        d_ptr as *const _,
+                        d_layout,
+                        d_ptr as *mut _,
+                        d_layout,
+                        &algo,
+                        ws_ptr as *mut _,
+                        ws_size,
+                        stream.cu_stream() as lt_sys::cudaStream_t,
+                    );
+                    if st == lt_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                        Ok(())
+                    } else {
+                        Err(TensorError::CudaDriver(format!("cublasLtMatmul BF16 status={st:?}")))
+                    }
+                });
+
+            let _ = lt_result::destroy_matrix_layout(a_layout);
+            let _ = lt_result::destroy_matrix_layout(b_layout);
+            let _ = lt_result::destroy_matrix_layout(d_layout);
+            let _ = lt_result::destroy_matmul_desc(desc);
+            res
+        }
     }
 
     /// Native Blackwell/Hopper FP8 (`CUDA_R_8F_E4M3`) Tensor Core `nn.Linear` via `cublasLt`:
@@ -273,26 +518,28 @@ impl CudaRuntime {
             )
             .map_err(|e| map_lt("d_layout", e))?;
 
-            let pref = lt_result::create_matmul_pref().map_err(|e| map_lt("create_pref", e))?;
-            let _ = lt_result::set_matmul_pref_attribute(
-                pref,
-                lt_sys::cublasLtMatmulPreferenceAttributes_t::CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                &ws_size as *const _ as *const _,
-                core::mem::size_of_val(&ws_size),
-            );
-
-            let heur = lt_result::get_matmul_algo_heuristic(
-                self.lt_handle,
-                desc,
-                a_layout,
-                b_layout,
-                d_layout,
-                d_layout,
-                pref,
-            );
-
-            let res = match heur {
-                Ok(h) => {
+            let key = AlgoKey {
+                kind: 1,
+                batch: 1,
+                m,
+                k,
+                n,
+                has_bias: bias_bf16.is_some(),
+            };
+            let res = self
+                .select_or_tune_algo(
+                    key,
+                    desc,
+                    a_ptr as *const _,
+                    a_layout,
+                    b_ptr as *const _,
+                    b_layout,
+                    d_ptr as *mut _,
+                    d_layout,
+                    ws_ptr as *mut _,
+                    ws_size,
+                )
+                .and_then(|algo| {
                     let alpha: f32 = 1.0;
                     let beta: f32 = 0.0;
                     let st = lt_sys::cublasLtMatmul(
@@ -308,7 +555,7 @@ impl CudaRuntime {
                         d_layout,
                         d_ptr as *mut _,
                         d_layout,
-                        &h.algo,
+                        &algo,
                         ws_ptr as *mut _,
                         ws_size,
                         stream.cu_stream() as lt_sys::cudaStream_t,
@@ -318,11 +565,8 @@ impl CudaRuntime {
                     } else {
                         Err(TensorError::CudaDriver(format!("cublasLtMatmul FP8 status={st:?}")))
                     }
-                }
-                Err(e) => Err(map_lt("heuristic", e)),
-            };
+                });
 
-            let _ = lt_result::destroy_matmul_pref(pref);
             let _ = lt_result::destroy_matrix_layout(a_layout);
             let _ = lt_result::destroy_matrix_layout(b_layout);
             let _ = lt_result::destroy_matrix_layout(d_layout);
@@ -363,6 +607,140 @@ impl CudaRuntime {
         };
         unsafe { self.blas_lt.matmul(cfg, b, a, c, None, None) }
             .map_err(|e| TensorError::CudaDriver(format!("CudaBlasLT::matmul_f32: {e:?}")))
+    }
+
+    /// Strided-batched BF16 Tensor Core GEMM via auto-tuned `cublasLt`:
+    /// - `trans_b == true`:  `c[b, m, n] = a[b, m, k] @ b[b, n, k]^T` (for Attention `Q @ K^T`)
+    /// - `trans_b == false`: `c[b, m, n] = a[b, m, k] @ b[b, k, n]`   (for Attention `P @ V`)
+    #[allow(clippy::too_many_arguments)]
+    pub fn bmm_bf16(
+        &self,
+        a: &CudaSlice<half::bf16>,
+        b: &CudaSlice<half::bf16>,
+        c: &mut CudaSlice<half::bf16>,
+        batch: usize,
+        m: usize,
+        k: usize,
+        n: usize,
+        trans_b: bool,
+        stride_a: i64,
+        stride_b: i64,
+        stride_c: i64,
+    ) -> Result<(), TensorError> {
+        let map_lt = |ctx: &str, e: cudarc::cublaslt::result::CublasError| {
+            TensorError::CudaDriver(format!("cublasLt BMM BF16 {ctx}: {e:?}"))
+        };
+        let stream = &self.compute_stream;
+        let (a_ptr, _ga) = b.device_ptr(stream);
+        let (b_ptr, _gb) = a.device_ptr(stream);
+        let (d_ptr, _gd) = c.device_ptr_mut(stream);
+        let (ws_ptr, _gws) = self.lt_workspace.device_ptr(stream);
+        let ws_size = self.lt_workspace.len();
+
+        unsafe {
+            let desc = lt_result::create_matmul_desc(
+                lt_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                lt_sys::cudaDataType_t::CUDA_R_32F,
+            )
+            .map_err(|e| map_lt("create_matmul_desc", e))?;
+            let trans_a_op: i32 = if trans_b { 1 } else { 0 };
+            let trans_b_op: i32 = 0;
+            let _ = lt_result::set_matmul_desc_attribute(
+                desc,
+                lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSA,
+                &trans_a_op as *const _ as *const _,
+                core::mem::size_of_val(&trans_a_op),
+            );
+            let _ = lt_result::set_matmul_desc_attribute(
+                desc,
+                lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSB,
+                &trans_b_op as *const _ as *const _,
+                core::mem::size_of_val(&trans_b_op),
+            );
+
+            let (a_rows, a_cols, a_ld) = if trans_b {
+                (k as u64, n as u64, k as i64)
+            } else {
+                (n as u64, k as u64, n as i64)
+            };
+            let a_layout = lt_result::create_matrix_layout(lt_sys::cudaDataType_t::CUDA_R_16BF, a_rows, a_cols, a_ld)
+                .map_err(|e| map_lt("a_layout", e))?;
+            let b_layout = lt_result::create_matrix_layout(lt_sys::cudaDataType_t::CUDA_R_16BF, k as u64, m as u64, k as i64)
+                .map_err(|e| map_lt("b_layout", e))?;
+            let d_layout = lt_result::create_matrix_layout(lt_sys::cudaDataType_t::CUDA_R_16BF, n as u64, m as u64, n as i64)
+                .map_err(|e| map_lt("d_layout", e))?;
+
+            let batch_i = batch as i32;
+            for (layout, stride) in [(a_layout, stride_b), (b_layout, stride_a), (d_layout, stride_c)] {
+                let _ = lt_result::set_matrix_layout_attribute(
+                    layout,
+                    lt_sys::cublasLtMatrixLayoutAttribute_t::CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT,
+                    &batch_i as *const _ as *const _,
+                    core::mem::size_of_val(&batch_i),
+                );
+                let _ = lt_result::set_matrix_layout_attribute(
+                    layout,
+                    lt_sys::cublasLtMatrixLayoutAttribute_t::CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
+                    &stride as *const _ as *const _,
+                    core::mem::size_of_val(&stride),
+                );
+            }
+
+            let key = AlgoKey {
+                kind: if trans_b { 2 } else { 3 },
+                batch,
+                m,
+                k,
+                n,
+                has_bias: false,
+            };
+            let res = self
+                .select_or_tune_algo(
+                    key,
+                    desc,
+                    a_ptr as *const _,
+                    a_layout,
+                    b_ptr as *const _,
+                    b_layout,
+                    d_ptr as *mut _,
+                    d_layout,
+                    ws_ptr as *mut _,
+                    ws_size,
+                )
+                .and_then(|algo| {
+                    let alpha: f32 = 1.0;
+                    let beta: f32 = 0.0;
+                    let st = lt_sys::cublasLtMatmul(
+                        self.lt_handle,
+                        desc,
+                        &alpha as *const _ as *const _,
+                        a_ptr as *const _,
+                        a_layout,
+                        b_ptr as *const _,
+                        b_layout,
+                        &beta as *const _ as *const _,
+                        d_ptr as *const _,
+                        d_layout,
+                        d_ptr as *mut _,
+                        d_layout,
+                        &algo,
+                        ws_ptr as *mut _,
+                        ws_size,
+                        stream.cu_stream() as lt_sys::cudaStream_t,
+                    );
+                    if st == lt_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                        Ok(())
+                    } else {
+                        Err(TensorError::CudaDriver(format!("cublasLt BMM BF16 status={st:?}")))
+                    }
+                });
+
+            let _ = lt_result::destroy_matrix_layout(a_layout);
+            let _ = lt_result::destroy_matrix_layout(b_layout);
+            let _ = lt_result::destroy_matrix_layout(d_layout);
+            let _ = lt_result::destroy_matmul_desc(desc);
+            res
+        }
     }
 }
 
