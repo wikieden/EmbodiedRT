@@ -5,7 +5,10 @@
 
 use ert_kernels::{PreprocessConfig, preprocess_rgb_u8_chw_into};
 use ert_paradigms::FlowActionExpertRunner;
-use ert_parity::{check_layer_parity, rl_mismatch_ratio};
+use ert_parity::{
+    RlGateThresholds, check_layer_parity, evaluate_gaussian_action_policy_rl_gate,
+    evaluate_rl_logprob_trajectory, rl_mismatch_ratio,
+};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -94,6 +97,71 @@ fn audit_rl_mismatch<'py>(
     let dict = PyDict::new(py);
     dict.set_item("seq_ratio", ratio)?;
     dict.set_item("passed", ok)?;
+    Ok(dict)
+}
+
+/// Evaluates a full GRPO/PPO rollout-vs-trainer log-prob trajectory against `r in [0.90, 1.15]` and `mean_kl < 1e-3`.
+#[pyfunction]
+fn audit_rl_trajectory<'py>(
+    py: Python<'py>,
+    trainer_logps: Vec<f64>,
+    rollout_logps: Vec<f64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    if trainer_logps.len() != rollout_logps.len() {
+        return Err(PyValueError::new_err(format!(
+            "length mismatch: trainer_logps={} vs rollout_logps={}",
+            trainer_logps.len(),
+            rollout_logps.len()
+        )));
+    }
+    let r = evaluate_rl_logprob_trajectory(&trainer_logps, &rollout_logps, &RlGateThresholds::default());
+    let dict = PyDict::new(py);
+    dict.set_item("seq_len", r.seq_len)?;
+    dict.set_item("seq_ratio", r.seq_importance_ratio)?;
+    dict.set_item("mean_step_kl", r.mean_step_kl)?;
+    dict.set_item("max_step_kl", r.max_step_kl)?;
+    dict.set_item("worst_step_index", r.worst_step_index)?;
+    dict.set_item("breaks_ppo_clip", r.breaks_ppo_clip)?;
+    dict.set_item("passed", r.passed)?;
+    Ok(dict)
+}
+
+/// Evaluates a continuous-action VLA policy rollout against trainer action means under Gaussian exploration.
+#[pyfunction]
+#[pyo3(signature = (trainer_means, rollout_means, action_dim, policy_std=0.5, sampled_actions=None))]
+fn audit_rl_action_policy<'py>(
+    py: Python<'py>,
+    trainer_means: Vec<f32>,
+    rollout_means: Vec<f32>,
+    action_dim: usize,
+    policy_std: f64,
+    sampled_actions: Option<Vec<f32>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    if action_dim == 0 || trainer_means.len() != rollout_means.len() || trainer_means.len() % action_dim != 0 {
+        return Err(PyValueError::new_err(
+            "trainer_means and rollout_means must have equal length divisible by action_dim > 0",
+        ));
+    }
+    let sampled = sampled_actions.unwrap_or_else(|| trainer_means.clone());
+    if sampled.len() != trainer_means.len() {
+        return Err(PyValueError::new_err("sampled_actions length mismatch"));
+    }
+    let r = evaluate_gaussian_action_policy_rl_gate(
+        &trainer_means,
+        &rollout_means,
+        &sampled,
+        action_dim,
+        policy_std,
+        &RlGateThresholds::default(),
+    );
+    let dict = PyDict::new(py);
+    dict.set_item("seq_len", r.seq_len)?;
+    dict.set_item("seq_ratio", r.seq_importance_ratio)?;
+    dict.set_item("mean_step_kl", r.mean_step_kl)?;
+    dict.set_item("max_step_kl", r.max_step_kl)?;
+    dict.set_item("worst_step_index", r.worst_step_index)?;
+    dict.set_item("breaks_ppo_clip", r.breaks_ppo_clip)?;
+    dict.set_item("passed", r.passed)?;
     Ok(dict)
 }
 
@@ -328,6 +396,8 @@ fn embodiedrt(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(preprocess_rgb_u8, m)?)?;
     m.add_function(wrap_pyfunction!(audit_layer_parity, m)?)?;
     m.add_function(wrap_pyfunction!(audit_rl_mismatch, m)?)?;
+    m.add_function(wrap_pyfunction!(audit_rl_trajectory, m)?)?;
+    m.add_function(wrap_pyfunction!(audit_rl_action_policy, m)?)?;
     m.add_function(wrap_pyfunction!(bf16_whitelist_json, m)?)?;
     m.add_class::<Engine>()?;
     Ok(())
