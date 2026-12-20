@@ -51,7 +51,19 @@ cargo run -p ert-cli -- soak 200
 
 ## Jetson Thor (`sm_110a`, CUDA 13.2) Real-Weight Benchmarks
 
-See [benchmarks/README.md](benchmarks/README.md) for the complete precision-labeled 5-model leaderboard (`SmolVLA`, `GR00T N1.7-3B`, `π0.5`, `Cosmos-Policy-2B`, `Motubrain 2.0 Nano`) vs. NVIDIA TensorRT `10.16.2` and PyTorch `2.11`, co-located 50 Hz soak (`+1.6%` p99 jitter), and GRPO/PPO RL parity gate results.
+Measured on **NVIDIA Jetson Thor** (`aarch64`, CUDA `13.2`, 120W) with **real open-source checkpoints** and live hardware power telemetry (`tegrastats` + `nvidia-smi`). Every engine's numerical precision is explicitly labeled:
+
+| Model (Real Checkpoint) | **EmbodiedRT Pure Rust (Best Gate-Passing)** | **EmbodiedRT Pure Rust (`BF16`)** | **NVIDIA TensorRT `10.16.2` (`FP16`)** | **PyTorch `2.11` CUDAGraph (`BF16`)** | **PyTorch `2.11` Eager (`BF16`)** | **Energy / Infer (vs. TRT)** |
+|---|---|---|---|---|---|---|
+| **SmolVLA 16L** (`lerobot/smolvla_base`, `H=50, ode=10`) | **`12.74 ms`** (`FP8-Mixed`, SNR `30.01 dB`) | **`18.48 ms`** (SNR `55.34 dB`) | `12.75 ms` (39s build) | `21.86 ms` | `40.00 ms` | **`524 mJ`** vs `778 mJ` (**-33%**) |
+| **GR00T N1.7-3B 32L DiT** (`nvidia/GR00T-N1.7-3B`, `H=40, ode=4`) | **`25.35 ms`** / `p99 25.81 ms` (`FP8-E4M3`, SNR `38.27 dB`) | **`34.09 ms`** (SNR `58.10 dB`) | `29.43 ms` (66s build) | `35.05 ms` | `50.22 ms` | **`1,115 mJ`** vs `2,066 mJ` (**-46%**) |
+| **π0.5 18L Gemma-300M** (`lerobot/pi05_base`, `H=50, ode=10`) | **`40.08 ms`** (`BF16`, SNR `37.54 dB`) | **`40.08 ms`** (SNR `37.54 dB`) | `56.34 ms` (44s build) | `45.17 ms` | `61.48 ms` | **`1,884 mJ`** vs `2,969 mJ` (**-37%**) |
+| **Cosmos-Policy 28L DiT** (`Cosmos-Policy-LIBERO-Predict2-2B`, `ode=5`) | **`54.47 ms`** (`FP8-Mixed`, SNR `30.00 dB`, `18.4 Hz`) | **`79.78 ms`** (SNR `47.93 dB`) | — | `90.69 ms` | `91.55 ms` | `3,236 mJ` (`59.4 W`) |
+| **Motubrain 2.0 Nano 26L** (`Motubrain2.0-Nano-Base`, `streams.1`, `ode=5`) | **`73.05 ms`** (`MXFP8-VEC32`, Cos `0.9990`, `13.7 Hz`) | **`87.67 ms`** (SNR `43.01 dB`) | — | `93.17 ms` | `95.53 ms` | `4,595 mJ` (`62.9 W`) |
+
+> - **`torch.compile`** crashes on Jetson Thor Blackwell `sm_110a` across all 5 models (`ptxas-blackwell` / `InductorError`).
+> - **Co-located 50 Hz Soak**: P0 `SmolVLA` running alongside `44,209` concurrent P2 GPU GEMMs sustains **`+1.6%` p99 jitter** (`14.34 → 14.57 ms`), `0` dropped frames, `0` runtime allocations; `ACT` edge fallback runs in **`0.41 ms` (`2440 Hz`)**.
+> - Full CPU/GPU/Unified-RAM/power telemetry, GRPO/PPO RL gate results, bottleneck analysis, and reproduction scripts are in [benchmarks/README.md](benchmarks/README.md).
 
 ## Status (v0.1.0 — Phase 0 → Phase 3 Complete)
 
