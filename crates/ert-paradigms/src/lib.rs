@@ -173,6 +173,67 @@ mod tests {
 
     #[cfg(feature = "cuda-nvrtc")]
     #[test]
+    fn cuda_p1_wams_bf16_and_fp8_graph_bench() {
+        use crate::adapters::wam_cuda::{WamDitCudaConfig, WamDitCudaEngine};
+        use ert_kernels::CudaKernelContext;
+        use ert_tensor::CudaRuntime;
+
+        let rt = CudaRuntime::new(0).expect("CUDA init failed");
+        let kernels = CudaKernelContext::with_context_and_stream(rt.context().clone(), rt.stream().clone())
+            .expect("NVRTC init failed");
+
+        let cases = [
+            WamDitCudaConfig::cosmos_policy(false, false),
+            WamDitCudaConfig::cosmos_policy(true, false),
+            WamDitCudaConfig::cosmos_policy(true, true),
+            WamDitCudaConfig::motus2_policy(false),
+            WamDitCudaConfig::motus2_policy(true),
+            WamDitCudaConfig::groot2_day1(false),
+            WamDitCudaConfig::groot2_day1(true),
+        ];
+
+        for cfg in cases {
+            let mut eng = WamDitCudaEngine::new_synthetic(&rt, cfg).expect("WAM init failed");
+            let key = eng.capture_ode_graph(&rt, &kernels).expect("WAM CudaGraph capture failed");
+            let n = cfg.horizon * cfg.action_dim;
+            let noise: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.01).sin()).collect();
+            let out = eng.replay_ode_graph(&rt, &key, &noise).expect("WAM replay failed");
+            assert_eq!(out.len(), n);
+            assert!(out.iter().all(|v| v.is_finite()), "{} produced NaN/Inf", cfg.name);
+
+            // Warmup 5 replays then time 30 replays
+            for _ in 0..5 {
+                let _ = eng.replay_ode_graph(&rt, &key, &noise).unwrap();
+            }
+            let iters = 30;
+            let mut ms = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = std::time::Instant::now();
+                let _ = eng.replay_ode_graph(&rt, &key, &noise).unwrap();
+                ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let prec = if cfg.use_fp8 { "FP8-E4M3" } else { "BF16" };
+            let cache_tag = if cfg.dit_step_cache { "+DiTCache" } else { "" };
+            println!(
+                "[P1 WAM {} | {}{} + CudaGraph] L={}, D={}, H={}, Ad={}, ode={}: p50={:.2} ms, p99={:.2} ms ({:.1} Hz)",
+                cfg.name,
+                prec,
+                cache_tag,
+                cfg.layers,
+                cfg.hidden,
+                cfg.horizon,
+                cfg.action_dim,
+                cfg.ode_steps,
+                ms[iters / 2],
+                ms[(iters * 99) / 100],
+                1000.0 / ms[iters / 2]
+            );
+        }
+    }
+
+    #[cfg(feature = "cuda-nvrtc")]
+    #[test]
     fn cuda_cosmos_policy_28layer_wam_dit_graph_bench() {
         use crate::adapters::cosmos_policy::cuda_wam::{ACTION_DIM, CosmosPolicyDitCuda};
         use ert_kernels::CudaKernelContext;

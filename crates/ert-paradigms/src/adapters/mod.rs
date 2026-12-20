@@ -15,6 +15,8 @@ pub mod motus2;
 pub mod pi05;
 pub mod smolvla;
 pub mod smolvla_full;
+#[cfg(feature = "cuda-nvrtc")]
+pub mod wam_cuda;
 
 pub use cosmos_policy::{CosmosPolicyAdapter, CosmosPolicyStepOutput, CosmosPolicyWamRunner};
 pub use groot2::{BimanualActionStep, Groot2Adapter, Groot2Day1Runner};
