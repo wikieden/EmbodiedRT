@@ -20,19 +20,20 @@ All measurements below were collected on **NVIDIA Jetson Thor** (`aarch64`, Blac
 
 Idle baseline on `thor57`: `RAM ≈ 14.5 GB / 125.7 GB`, `VDD_GPU ≈ 2.0 W`, `VIN ≈ 20.1 W`.
 **Energy per inference** = `VIN (W) × p50 (ms)` in millijoules (`mJ`).
+**Perf / Watt (`Hz/W`)** = `(1000 / p50_ms) / VIN (W)` (control-loop Hz per Watt of total board power; higher is better).
 
-| Engine & Model | Precision | `p50` | CPU Avg (1-Core Peak) | GPU Util | Unified RAM Δ | `VDD_GPU` | `VDD_CPU_SOC` | Total Board `VIN` | **Energy / Infer** |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **EmbodiedRT SmolVLA 16L** | `FP8-Mixed` | **`12.74 ms`** | `4.9%` (`93%`) | `94.0%` | `+1,402 MB` | **`13.9 W`** | `9.7 W` | **`41.1 W`** | **`524 mJ`** (**-33%**) |
-| **TensorRT 10.16.2 SmolVLA 16L** | `FP16` | `12.75 ms` | `1.4%` (`53%`) | `95.7%` | `+225 MB` | `24.4 W` | `13.6 W` | `61.0 W` | `778 mJ` |
-| **EmbodiedRT GR00T N1.7 32L** | `FP8-E4M3` | **`25.35 ms`** | `5.4%` (`100%`) | `53.3%` | `+7,015 MB` \* | **`11.1 W`** | `10.5 W` | **`44.0 W`** | **`1,115 mJ`** (**-46%**) |
-| **EmbodiedRT GR00T N1.7 32L** | `BF16` | `34.09 ms` | `4.4%` (`100%`) | `73.0%` | `+7,034 MB` \* | `12.5 W` | `12.4 W` | `48.3 W` | `1,647 mJ` |
-| **TensorRT 10.16.2 GR00T N1.7 32L** | `FP16` | `29.43 ms` | `2.7%` (`100%`) | `86.4%` | `+1,243 MB` | `28.1 W` | `16.7 W` | `70.2 W` | `2,066 mJ` |
-| **EmbodiedRT π0.5 18L** | `BF16` | **`40.08 ms`** | `3.6%` (`100%`) | `70.0%` | `+2,241 MB` | **`14.1 W`** | `11.3 W` | **`47.0 W`** | **`1,884 mJ`** (**-37%**) |
-| **TensorRT 10.16.2 π0.5 18L** | `FP16` | `56.34 ms` | `1.3%` (`46%`) | `89.4%` | `+235 MB` | `21.3 W` | `11.7 W` | `52.7 W` | `2,969 mJ` |
-| **PyTorch 2.11 π0.5 18L** | `BF16` Eager | `61.48 ms` | `10.0%` (`100%`) | **`3.3%`** | `+2,787 MB` | `6.6 W` | `9.1 W` | `29.4 W` | `1,808 mJ` (starved) |
-| **EmbodiedRT Cosmos-Policy 28L** | `FP8-Mixed` | **`54.47 ms`** | `3.6%` (`100%`) | `82.7%` | `+4,002 MB` | `18.2 W` | `13.0 W` | `59.4 W` | `3,236 mJ` |
-| **EmbodiedRT Motubrain 2.0 Nano 26L** | `MXFP8-VEC32` | **`73.05 ms`** | `3.2%` (`100%`) | `86.4%` | `+16,073 MB` \* | `19.0 W` | `15.2 W` | `62.9 W` | `4,595 mJ` |
+| Engine & Model | Precision | `p50` | CPU Avg (1-Core Peak) | GPU Util | Unified RAM Δ | `VDD_GPU` | `VDD_CPU_SOC` | Total Board `VIN` | **Energy / Infer** | **Perf / Watt (`Hz/W`)** |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **EmbodiedRT SmolVLA 16L** | `FP8-Mixed` | **`12.74 ms`** | `4.9%` (`93%`) | `94.0%` | `+1,402 MB` | **`13.9 W`** | `9.7 W` | **`41.1 W`** | **`524 mJ`** (**-33%**) | **`1.91 Hz/W`** (**1.48×**) |
+| **TensorRT 10.16.2 SmolVLA 16L** | `FP16` | `12.75 ms` | `1.4%` (`53%`) | `95.7%` | `+225 MB` | `24.4 W` | `13.6 W` | `61.0 W` | `778 mJ` | `1.29 Hz/W` |
+| **EmbodiedRT GR00T N1.7 32L** | `FP8-E4M3` | **`25.35 ms`** | `5.4%` (`100%`) | `53.3%` | `+7,015 MB` \* | **`11.1 W`** | `10.5 W` | **`44.0 W`** | **`1,115 mJ`** (**-46%**) | **`0.90 Hz/W`** (**1.88×**) |
+| **EmbodiedRT GR00T N1.7 32L** | `BF16` | `34.09 ms` | `4.4%` (`100%`) | `73.0%` | `+7,034 MB` \* | `12.5 W` | `12.4 W` | `48.3 W` | `1,647 mJ` | `0.61 Hz/W` (**1.27×**) |
+| **TensorRT 10.16.2 GR00T N1.7 32L** | `FP16` | `29.43 ms` | `2.7%` (`100%`) | `86.4%` | `+1,243 MB` | `28.1 W` | `16.7 W` | `70.2 W` | `2,066 mJ` | `0.48 Hz/W` |
+| **EmbodiedRT π0.5 18L** | `BF16` | **`40.08 ms`** | `3.6%` (`100%`) | `70.0%` | `+2,241 MB` | **`14.1 W`** | `11.3 W` | **`47.0 W`** | **`1,884 mJ`** (**-37%**) | **`0.53 Hz/W`** (**1.56×**) |
+| **TensorRT 10.16.2 π0.5 18L** | `FP16` | `56.34 ms` | `1.3%` (`46%`) | `89.4%` | `+235 MB` | `21.3 W` | `11.7 W` | `52.7 W` | `2,969 mJ` | `0.34 Hz/W` |
+| **PyTorch 2.11 π0.5 18L** | `BF16` Eager | `61.48 ms` | `10.0%` (`100%`) | **`3.3%`** | `+2,787 MB` | `6.6 W` | `9.1 W` | `29.4 W` | `1,808 mJ` (starved) | `0.55 Hz/W` (misses 20 Hz) |
+| **EmbodiedRT Cosmos-Policy 28L** | `FP8-Mixed` | **`54.47 ms`** | `3.6%` (`100%`) | `82.7%` | `+4,002 MB` | `18.2 W` | `13.0 W` | `59.4 W` | `3,236 mJ` | **`0.31 Hz/W`** |
+| **EmbodiedRT Motubrain 2.0 Nano 26L** | `MXFP8-VEC32` | **`73.05 ms`** | `3.2%` (`100%`) | `86.4%` | `+16,073 MB` \* | `19.0 W` | `15.2 W` | `62.9 W` | `4,595 mJ` | **`0.22 Hz/W`** |
 
 > \* **Note on Unified RAM Δ**: On Jetson Thor's unified memory, `tegrastats RAM` includes Linux mmap page cache. `EmbodiedRT` currently mmaps the full multi-component `.safetensors` checkpoints (`GR00T N1.7` 6.5 GB dual-shard including VLM; `Motubrain 2.0 Nano` 16.68 GB all 3 MoT streams), whereas `trtexec` loads only the pre-stripped Action Expert `.engine` file.
 
