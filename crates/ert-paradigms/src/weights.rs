@@ -87,6 +87,42 @@ pub struct Fp8Weight {
     pub scale: cudarc::driver::CudaSlice<f32>,
 }
 
+/// Quantized Blackwell Block-Scaled MXFP8 (`VEC32_UE8M0`) weight on GPU (`data: [out, in]` + 128×4 swizzled `scales_ue8m0`).
+#[cfg(feature = "cuda-nvrtc")]
+pub struct Mxfp8Weight {
+    pub data: cudarc::driver::CudaSlice<u8>,
+    pub scales_ue8m0: cudarc::driver::CudaSlice<u8>,
+}
+
+/// Quantizes a `[rows, k]` FP32 matrix to Blackwell MXFP8 (`E4M3` + 128×4 swizzled `UE8M0` scales).
+#[cfg(feature = "cuda-nvrtc")]
+pub fn quantize_f32_to_mxfp8_vec32(data: &[f32], rows: usize, k: usize) -> (Vec<u8>, Vec<u8>) {
+    assert_eq!(k % 32, 0, "MXFP8 VEC32_UE8M0 requires k % 32 == 0");
+    assert_eq!(data.len(), rows * k);
+    let k_blocks = k / 32;
+    let mut q = vec![0u8; rows * k];
+    let mut sc = vec![0u8; ert_tensor::CudaRuntime::mxfp8_swizzled_scale_len(rows, k)];
+    for r in 0..rows {
+        for kb in 0..k_blocks {
+            let base = r * k + kb * 32;
+            let amax = data[base..base + 32].iter().fold(0.0_f32, |a, &b| a.max(b.abs()));
+            let e_raw = if amax <= 1e-30 {
+                0u8
+            } else {
+                let req = amax / 448.0;
+                (req.log2().ceil() as i32 + 127).clamp(1, 254) as u8
+            };
+            let scale = if e_raw == 0 { 1.0 } else { f32::from_bits((e_raw as u32) << 23) };
+            let inv = 1.0 / scale;
+            sc[ert_tensor::CudaRuntime::mxfp8_swizzle_offset(r, kb, k_blocks)] = e_raw;
+            for j in 0..32 {
+                q[base + j] = f32_to_fp8_e4m3(data[base + j] * inv);
+            }
+        }
+    }
+    (q, sc)
+}
+
 /// Precision-selectable GPU linear weight (BF16 or Blackwell FP8 E4M3).
 #[cfg(feature = "cuda-nvrtc")]
 pub enum LinearWeight {

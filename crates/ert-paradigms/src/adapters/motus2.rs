@@ -216,7 +216,7 @@ pub mod cuda_real {
     //! `ffn=6912` ReGLU, `action_in=110 -> action_out=55` Astribot S1 bimanual), bypassing `video_output`
     //! and following the official `manifest.json` quantization policy (`qkv` + `up` in FP8, `projection` + `down` in BF16).
 
-    use crate::weights::{LinearWeight, SafetensorsArchive};
+    use crate::weights::{LinearWeight, Mxfp8Weight, SafetensorsArchive, quantize_f32_to_mxfp8_vec32};
     use cudarc::driver::CudaSlice;
     use ert_kernels::CudaKernelContext;
     use ert_tensor::{CudaGraphPool, CudaRuntime, GraphBucketKey, TensorError};
@@ -229,10 +229,16 @@ pub mod cuda_real {
     pub const IN_DIM: usize = 110;  // 55 noisy action + 55 state/mask
     pub const OUT_DIM: usize = 55;  // Astribot S1 bimanual 55-DoF
 
+    enum MotUpWeight {
+        Bf16(CudaSlice<half::bf16>),
+        Fp8(crate::weights::Fp8Weight),
+        Mxfp8(Mxfp8Weight),
+    }
+
     struct MotActionLayer {
         qkv_w: LinearWeight,              // [7680, 2560]
         proj_w: CudaSlice<half::bf16>,    // [2560, 2560] (BF16 per manifest.json)
-        up_w: LinearWeight,               // [13824, 2560]
+        up_w: MotUpWeight,                // [13824, 2560] (BF16 / FP8 / Blackwell MXFP8 VEC32_UE8M0)
         down_w: CudaSlice<half::bf16>,    // [2560, 6912] (BF16 per manifest.json)
     }
 
@@ -265,6 +271,7 @@ pub mod cuda_real {
         vel_f32: CudaSlice<f32>,
         out_state: CudaSlice<f32>,
         fp8_scratch: CudaSlice<u8>,
+        mxfp8_scales_scratch: CudaSlice<u8>,
         fp8_scale_norm: CudaSlice<f32>,
         fp8_inv_scale_norm: f32,
         graph_pool: CudaGraphPool,
@@ -278,20 +285,38 @@ pub mod cuda_real {
             ode_steps: usize,
             use_fp8: bool,
         ) -> Result<Self, String> {
+            Self::from_safetensors_mode(archive, rt, horizon, ode_steps, use_fp8, false)
+        }
+
+        pub fn from_safetensors_mode(
+            archive: &SafetensorsArchive,
+            rt: &CudaRuntime,
+            horizon: usize,
+            ode_steps: usize,
+            use_fp8: bool,
+            use_mxfp8: bool,
+        ) -> Result<Self, String> {
             let s = rt.stream();
             let up_bf16 = |name: &str| -> Result<CudaSlice<half::bf16>, String> {
                 archive.upload_bf16(name, rt).map(|(_, d)| d).map_err(|e| format!("{e}"))
             };
-            let up_lin = |name: &str| -> Result<LinearWeight, String> {
-                if use_fp8 {
+            let up_gate_up = |name: &str| -> Result<MotUpWeight, String> {
+                if use_mxfp8 {
+                    let (shape, vals) = archive.load_f32(name).map_err(|e| format!("{e}"))?;
+                    let (rows, k) = (shape[0], shape[1]);
+                    let (q, sc) = quantize_f32_to_mxfp8_vec32(&vals, rows, k);
+                    let data = s.clone_htod(&q).map_err(|e| format!("htod mxfp8 data: {e}"))?;
+                    let scales_ue8m0 = s.clone_htod(&sc).map_err(|e| format!("htod mxfp8 sc: {e}"))?;
+                    Ok(MotUpWeight::Mxfp8(Mxfp8Weight { data, scales_ue8m0 }))
+                } else if use_fp8 {
                     archive
                         .upload_concat_fp8_e4m3(&[name], rt)
-                        .map(LinearWeight::Fp8)
+                        .map(MotUpWeight::Fp8)
                         .map_err(|e| format!("{e}"))
                 } else {
                     archive
                         .upload_bf16(name, rt)
-                        .map(|(_, d)| LinearWeight::Bf16(d))
+                        .map(|(_, d)| MotUpWeight::Bf16(d))
                         .map_err(|e| format!("{e}"))
                 }
             };
@@ -310,7 +335,7 @@ pub mod cuda_real {
                 layers.push(MotActionLayer {
                     qkv_w: LinearWeight::Bf16(up_bf16(&format!("{p}.qkv.weight"))?),
                     proj_w: up_bf16(&format!("{p}.projection.weight"))?,
-                    up_w: up_lin(&format!("{p}.up.weight"))?,
+                    up_w: up_gate_up(&format!("{p}.up.weight"))?,
                     down_w: up_bf16(&format!("{p}.down.weight"))?,
                 });
             }
@@ -347,6 +372,9 @@ pub mod cuda_real {
                 vel_f32: alloc_f32(horizon * OUT_DIM)?,
                 out_state: alloc_f32(horizon * OUT_DIM)?,
                 fp8_scratch: s.alloc_zeros::<u8>(horizon * HIDDEN).map_err(|e| format!("alloc fp8: {e}"))?,
+                mxfp8_scales_scratch: s
+                    .alloc_zeros::<u8>(CudaRuntime::mxfp8_swizzled_scale_len(horizon, HIDDEN))
+                    .map_err(|e| format!("alloc mxfp8 sc: {e}"))?,
                 fp8_scale_norm: s.clone_htod(&[sc_norm]).map_err(|e| format!("htod sc_norm: {e}"))?,
                 fp8_inv_scale_norm: 1.0 / sc_norm,
                 graph_pool: CudaGraphPool::default(),
@@ -415,13 +443,32 @@ pub mod cuda_real {
                 rt.linear_bf16(&self.attn_shd, &lw.proj_w, None, &mut self.proj_out, h, HIDDEN, HIDDEN)?;
 
                 match &lw.up_w {
-                    LinearWeight::Fp8(w) => {
+                    MotUpWeight::Mxfp8(w) => {
+                        kernels
+                            .add_layernorm_no_affine_f32_to_bf16_cuda(&mut self.h, &self.proj_out, &mut self.h_norm, h, HIDDEN, 1e-6)
+                            .map_err(map_k)?;
+                        kernels
+                            .bf16_to_mxfp8_vec32_cuda(&self.h_norm, &mut self.fp8_scratch, &mut self.mxfp8_scales_scratch, h, HIDDEN)
+                            .map_err(map_k)?;
+                        rt.linear_mxfp8_vec32(
+                            &self.fp8_scratch,
+                            &self.mxfp8_scales_scratch,
+                            &w.data,
+                            &w.scales_ue8m0,
+                            None,
+                            &mut self.mlp_up,
+                            h,
+                            HIDDEN,
+                            2 * FFN,
+                        )?;
+                    }
+                    MotUpWeight::Fp8(w) => {
                         kernels
                             .add_layernorm_no_affine_f32_to_fp8_cuda(&mut self.h, &self.proj_out, &mut self.fp8_scratch, h, HIDDEN, 1e-6, self.fp8_inv_scale_norm)
                             .map_err(map_k)?;
                         rt.linear_fp8_e4m3(&self.fp8_scratch, &self.fp8_scale_norm, &w.data, &w.scale, None, &mut self.mlp_up, h, HIDDEN, 2 * FFN)?;
                     }
-                    LinearWeight::Bf16(w) => {
+                    MotUpWeight::Bf16(w) => {
                         kernels
                             .add_layernorm_no_affine_f32_to_bf16_cuda(&mut self.h, &self.proj_out, &mut self.h_norm, h, HIDDEN, 1e-6)
                             .map_err(map_k)?;

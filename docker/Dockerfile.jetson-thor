@@ -1,0 +1,24 @@
+# EmbodiedRT v1.0 Jetson Thor (Blackwell sm_110a, CUDA 13.2) Deployment Container
+# Pure-Rust default build: zero CMake, zero C++, zero LLVM, zero Python runtime required.
+FROM nvcr.io/nvidia/cuda:13.2.0-devel-ubuntu24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl ca-certificates pkg-config build-essential \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+
+WORKDIR /opt/embodiedrt
+COPY Cargo.toml Cargo.lock ./
+COPY configs ./configs
+COPY crates ./crates
+
+# Build pure-Rust CLI with native Blackwell CUDA NVRTC + cublasLt FP8/MXFP8 support
+RUN cargo build --release -p ert-cli --features cuda-nvrtc
+
+ENTRYPOINT ["/opt/embodiedrt/target/release/ert-cli"]
+CMD ["demo"]

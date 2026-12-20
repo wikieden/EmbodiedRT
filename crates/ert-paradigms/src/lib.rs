@@ -10,9 +10,11 @@ pub use adapter::{
     ObservationFrame, ParadigmKind,
 };
 pub use adapters::{
-    BimanualActionStep, CosmosPolicyAdapter, CosmosPolicyStepOutput, CosmosPolicyWamRunner,
-    Groot2Adapter, Groot2Day1Runner, GrootN17Adapter, Motus2Adapter, Motus2ExpertMask,
-    Motus2StepOutput, Motus2WamRunner, Pi05Adapter, SmolVlaAdapter,
+    ActEdgeAdapter, ActEdgeFallbackRunner, BimanualActionStep, CosmosPolicyAdapter,
+    CosmosPolicyStepOutput, CosmosPolicyWamRunner, DreamZeroAdapter, DreamZeroStepOutput,
+    DreamZeroWamRunner, Groot2Adapter, Groot2Day1Runner, GrootN17Adapter, Motus2Adapter,
+    Motus2ExpertMask, Motus2StepOutput, Motus2WamRunner, OpenVlaOftAdapter, Pi05Adapter,
+    Pi0FastAdapter, SmolVlaAdapter, SpeculativeArVlaRunner, SpeculativeDecodeOutput,
 };
 pub use weights::{SafetensorsArchive, ShardedSafetensors, TensorMeta, WeightError};
 
@@ -171,6 +173,79 @@ mod tests {
         assert!(g2.step_state_relative(&rgb, &tac128, &[0.0_f32; 10]).is_err());
     }
 
+    #[test]
+    fn m31b_ar_vla_act_edge_and_dreamzero_paradigms() {
+        // 1. AR VLA: OpenVLA-OFT & pi0-FAST
+        let oft = OpenVlaOftAdapter::base_7b().compile_plan(256);
+        assert_eq!(oft.paradigm, ParadigmKind::AutoregressiveVla);
+        assert_eq!(oft.kv_mode, KvMode::Paged);
+        assert!(!oft.cuda_graph_ode_eligible);
+
+        let fast = Pi0FastAdapter::base_3b().compile_plan(256);
+        assert_eq!(fast.paradigm, ParadigmKind::AutoregressiveVla);
+        assert_eq!(fast.kv_mode, KvMode::Radix);
+
+        let mut ar = SpeculativeArVlaRunner::new(64, 16, 4);
+        let rgb = [100_u8, 120, 140, 110, 130, 150];
+        let r1 = ar.decode_action_tokens(42, &rgb, 0.0);
+        let r2 = ar.decode_action_tokens(42, &rgb, 0.0);
+        assert!(!r1.prefix_cache_hit && r2.prefix_cache_hit);
+        assert_eq!(r1.tokens.len(), 16);
+        assert_eq!(r1.accepted_draft_tokens, 16);
+        assert_eq!(r1.logits_flat.len(), 16 * 64);
+
+        // 2. Edge Small Fallback: ACT
+        let act_plan = ActEdgeAdapter::base().compile_plan(64);
+        assert_eq!(act_plan.paradigm, ParadigmKind::EdgeSmall);
+        assert!(act_plan.cuda_graph_ode_eligible);
+        let act = ActEdgeFallbackRunner::new(16, 14);
+        let chunk = act.infer_fallback_chunk(&rgb, &[0.5_f32; 14]).unwrap();
+        assert_eq!(chunk.len(), 16 * 14);
+        assert!(act.infer_fallback_chunk(&rgb, &[0.5_f32; 7]).is_err());
+
+        // 3. Large WAM: DreamZero 14B Wan-DiT
+        let dz_plan = DreamZeroAdapter::wan_14b().compile_plan(512);
+        assert_eq!(dz_plan.paradigm, ParadigmKind::VideoWam);
+        assert_eq!(dz_plan.kv_mode, KvMode::Rolling);
+        let mut dz = DreamZeroWamRunner::new(4, 16, 8);
+        let dz_pol = dz.step(&rgb, ExecutionMode::Policy);
+        assert!(dz_pol.vae_bypassed);
+        assert_eq!(dz_pol.dit_cache_reuses, 2);
+        assert_eq!(dz_pol.actions.len(), 24 * 16);
+    }
+
+    #[cfg(feature = "cuda-nvrtc")]
+    #[test]
+    fn cuda_act_edge_fallback_sub10ms() {
+        use crate::adapters::act_edge::cuda_act::{ACTION_DIM, ActEdgeCuda};
+        use ert_kernels::CudaKernelContext;
+        use ert_tensor::CudaRuntime;
+
+        let rt = CudaRuntime::new(0).expect("CUDA init failed");
+        let kernels = CudaKernelContext::with_context_and_stream(rt.context().clone(), rt.stream().clone())
+            .expect("NVRTC init failed");
+        let horizon = 16usize;
+        let mut act = ActEdgeCuda::new(&rt, horizon).expect("ActEdgeCuda init failed");
+        let key = act.capture_graph(&rt, &kernels).expect("ACT CudaGraph capture failed");
+        let state: Vec<f32> = (0..horizon * ACTION_DIM).map(|i| ((i as f32) * 0.02).sin()).collect();
+        for _ in 0..5 {
+            let _ = act.replay(&rt, &key, &state).unwrap();
+        }
+        let iters = 50;
+        let mut ms = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = std::time::Instant::now();
+            let out = act.replay(&rt, &key, &state).unwrap();
+            ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            assert!(out.iter().all(|v| v.is_finite()));
+        }
+        ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let p50 = ms[iters / 2];
+        let p99 = ms[(iters * 99) / 100];
+        println!("[M3.1b ACT Edge Fallback 4L BF16 + CudaGraph] H={horizon}, D={ACTION_DIM}: p50={p50:.2} ms, p99={p99:.2} ms ({:.0} Hz)", 1000.0 / p50);
+        assert!(p99 <= 10.0, "ACT Edge Fallback p99 {p99:.2} ms exceeded 10.0 ms SLO!");
+    }
+
     #[cfg(feature = "cuda-nvrtc")]
     #[test]
     fn cuda_p1_wams_bf16_and_fp8_graph_bench() {
@@ -311,9 +386,16 @@ mod tests {
         let archive = SafetensorsArchive::from_file(&path).expect("load Motubrain2.0-Nano safetensors failed");
         let horizon = 32usize;
         let ode_steps: usize = std::env::var("MOTUS2_ODE_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(5);
+        let use_mxfp8 = std::env::var("ERT_USE_MXFP8").map(|v| v == "1").unwrap_or(false);
         let use_fp8 = std::env::var("ERT_USE_FP8").map(|v| v == "1").unwrap_or(false);
-        let prec = if use_fp8 { "FP8-Mixed" } else { "BF16" };
-        let mut expert = Motubrain2NanoRealCuda::from_safetensors(&archive, &rt, horizon, ode_steps, use_fp8)
+        let prec = if use_mxfp8 {
+            "MXFP8-VEC32"
+        } else if use_fp8 {
+            "FP8-Mixed"
+        } else {
+            "BF16"
+        };
+        let mut expert = Motubrain2NanoRealCuda::from_safetensors_mode(&archive, &rt, horizon, ode_steps, use_fp8, use_mxfp8)
             .expect("Motubrain2NanoRealCuda init failed");
         let load_s = t_load.elapsed().as_secs_f64();
 

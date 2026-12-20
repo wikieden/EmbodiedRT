@@ -4,8 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+cuda-nvrtc = ["dep:half", "ert-tensor/cuda-nvrtc", "ert-kernels/cuda-nvrtc", "ert-paradigms/cuda-nvrtc"]
+
 [dependencies]
+ert-bus = { path = "../ert-bus" }
+ert-kernels = { path = "../ert-kernels" }
 ert-orchestrator = { path = "../ert-orchestrator" }
 ert-paradigms = { path = "../ert-paradigms" }
 ert-parity = { path = "../ert-parity" }
 ert-realtime = { path = "../ert-realtime" }
+ert-tensor = { path = "../ert-tensor" }
+half = { version = "2", optional = true }

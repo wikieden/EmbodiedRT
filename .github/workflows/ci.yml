@@ -1,0 +1,24 @@
+name: EmbodiedRT CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  pure-rust-workspace:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run pure-Rust workspace tests (zero CMake/C++/CUDA)
+        run: cargo test --workspace
+      - name: Run CLI end-to-end verification
+        run: |
+          cargo run -p ert-cli -- demo
+          cargo run -p ert-cli -- audit
+          cargo run -p ert-cli -- plan
+          cargo run -p ert-cli -- soak 100

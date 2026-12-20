@@ -698,6 +698,218 @@ impl CudaRuntime {
         }
     }
 
+    /// Computes NVIDIA Blackwell `cublasLt` 128×4 swizzled scale buffer length (in bytes)
+    /// for a `[rows, k]` MXFP8 (`VEC32_UE8M0`) matrix (`k` must be a multiple of 32).
+    pub fn mxfp8_swizzled_scale_len(rows: usize, k: usize) -> usize {
+        let k_blocks = k.div_ceil(32);
+        let r_tiles = rows.div_ceil(128);
+        let k_tiles = k_blocks.div_ceil(4);
+        r_tiles * k_tiles * 512
+    }
+
+    /// Computes NVIDIA Blackwell `cublasLt` 128×4 swizzled byte offset for `(row, kb)`
+    /// where `kb = k_idx / 32` and `k_blocks = k / 32`.
+    #[inline]
+    pub fn mxfp8_swizzle_offset(row: usize, kb: usize, k_blocks: usize) -> usize {
+        let k_tiles = k_blocks.div_ceil(4);
+        let tile_r = row / 128;
+        let tile_k = kb / 4;
+        let r_in = row % 128;
+        let k_in = kb % 4;
+        (tile_r * k_tiles + tile_k) * 512 + (r_in % 32) * 16 + (r_in / 32) * 4 + k_in
+    }
+
+    /// Native Blackwell (`sm_100` / `sm_110a`) Block-Scaled **MXFP8 (`VEC32_UE8M0`)** Tensor Core
+    /// `nn.Linear` via `cublasLt` (`CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0 = 2`):
+    /// `out_bf16[m, n] = dequant_vec32(x_fp8[m, k], x_scales_ue8m0) @ dequant_vec32(weight_fp8[n, k], w_scales_ue8m0)^T (+ bias)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_mxfp8_vec32(
+        &self,
+        x_fp8: &CudaSlice<u8>,
+        x_scales_ue8m0: &CudaSlice<u8>,
+        weight_fp8: &CudaSlice<u8>,
+        w_scales_ue8m0: &CudaSlice<u8>,
+        bias_bf16: Option<&CudaSlice<half::bf16>>,
+        out_bf16: &mut CudaSlice<half::bf16>,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<(), TensorError> {
+        let map_lt = |ctx: &str, e: cudarc::cublaslt::result::CublasError| {
+            TensorError::CudaDriver(format!("cublasLt MXFP8 {ctx}: {e:?}"))
+        };
+        let stream = &self.compute_stream;
+        let (a_ptr, _ga) = weight_fp8.device_ptr(stream);
+        let (b_ptr, _gb) = x_fp8.device_ptr(stream);
+        let (d_ptr, _gd) = out_bf16.device_ptr_mut(stream);
+        let (a_scale_ptr, _gas) = w_scales_ue8m0.device_ptr(stream);
+        let (b_scale_ptr, _gbs) = x_scales_ue8m0.device_ptr(stream);
+        let (ws_ptr, _gws) = self.lt_workspace.device_ptr(stream);
+        let ws_size = self.lt_workspace.len();
+
+        unsafe {
+            let desc = lt_result::create_matmul_desc(
+                lt_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                lt_sys::cudaDataType_t::CUDA_R_32F,
+            )
+            .map_err(|e| map_lt("create_matmul_desc", e))?;
+
+            let trans_a: i32 = 1; // CUBLAS_OP_T
+            let trans_b: i32 = 0; // CUBLAS_OP_N
+            let scale_mode_vec32: i32 = 2; // CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0
+            let a_sc_dev = a_scale_ptr as *const core::ffi::c_void;
+            let b_sc_dev = b_scale_ptr as *const core::ffi::c_void;
+
+            // Raw enum values verified in CUDA 13.2 cublasLt.h:
+            // CUBLASLT_MATMUL_DESC_A_SCALE_MODE = 31, CUBLASLT_MATMUL_DESC_B_SCALE_MODE = 32
+            let attr_a_scale_mode: lt_sys::cublasLtMatmulDescAttributes_t = core::mem::transmute(31u32);
+            let attr_b_scale_mode: lt_sys::cublasLtMatmulDescAttributes_t = core::mem::transmute(32u32);
+
+            let _ = lt_result::set_matmul_desc_attribute(
+                desc,
+                lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSA,
+                &trans_a as *const _ as *const _,
+                core::mem::size_of_val(&trans_a),
+            );
+            let _ = lt_result::set_matmul_desc_attribute(
+                desc,
+                lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSB,
+                &trans_b as *const _ as *const _,
+                core::mem::size_of_val(&trans_b),
+            );
+            lt_result::set_matmul_desc_attribute(
+                desc,
+                attr_a_scale_mode,
+                &scale_mode_vec32 as *const _ as *const _,
+                core::mem::size_of_val(&scale_mode_vec32),
+            )
+            .map_err(|e| map_lt("A_SCALE_MODE=VEC32_UE8M0", e))?;
+            lt_result::set_matmul_desc_attribute(
+                desc,
+                attr_b_scale_mode,
+                &scale_mode_vec32 as *const _ as *const _,
+                core::mem::size_of_val(&scale_mode_vec32),
+            )
+            .map_err(|e| map_lt("B_SCALE_MODE=VEC32_UE8M0", e))?;
+            let _ = lt_result::set_matmul_desc_attribute(
+                desc,
+                lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                &a_sc_dev as *const _ as *const _,
+                core::mem::size_of_val(&a_sc_dev),
+            );
+            let _ = lt_result::set_matmul_desc_attribute(
+                desc,
+                lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                &b_sc_dev as *const _ as *const _,
+                core::mem::size_of_val(&b_sc_dev),
+            );
+
+            let _bias_guard;
+            if let Some(bias) = bias_bf16 {
+                let (bp, bg) = bias.device_ptr(stream);
+                _bias_guard = Some(bg);
+                let ep = lt_sys::cublasLtEpilogue_t::CUBLASLT_EPILOGUE_BIAS;
+                let bp_ptr = bp as *const core::ffi::c_void;
+                let b_dtype = lt_sys::cudaDataType_t::CUDA_R_16BF;
+                let _ = lt_result::set_matmul_desc_attribute(
+                    desc,
+                    lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_EPILOGUE,
+                    &ep as *const _ as *const _,
+                    core::mem::size_of_val(&ep),
+                );
+                let _ = lt_result::set_matmul_desc_attribute(
+                    desc,
+                    lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+                    &bp_ptr as *const _ as *const _,
+                    core::mem::size_of_val(&bp_ptr),
+                );
+                let _ = lt_result::set_matmul_desc_attribute(
+                    desc,
+                    lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE,
+                    &b_dtype as *const _ as *const _,
+                    core::mem::size_of_val(&b_dtype),
+                );
+            }
+
+            let a_layout = lt_result::create_matrix_layout(
+                lt_sys::cudaDataType_t::CUDA_R_8F_E4M3,
+                k as u64,
+                n as u64,
+                k as i64,
+            )
+            .map_err(|e| map_lt("a_layout", e))?;
+            let b_layout = lt_result::create_matrix_layout(
+                lt_sys::cudaDataType_t::CUDA_R_8F_E4M3,
+                k as u64,
+                m as u64,
+                k as i64,
+            )
+            .map_err(|e| map_lt("b_layout", e))?;
+            let d_layout = lt_result::create_matrix_layout(
+                lt_sys::cudaDataType_t::CUDA_R_16BF,
+                n as u64,
+                m as u64,
+                n as i64,
+            )
+            .map_err(|e| map_lt("d_layout", e))?;
+
+            let key = AlgoKey {
+                kind: 4,
+                batch: 1,
+                m,
+                k,
+                n,
+                has_bias: bias_bf16.is_some(),
+            };
+            let res = self
+                .select_or_tune_algo(
+                    key,
+                    desc,
+                    a_ptr as *const _,
+                    a_layout,
+                    b_ptr as *const _,
+                    b_layout,
+                    d_ptr as *mut _,
+                    d_layout,
+                    ws_ptr as *mut _,
+                    ws_size,
+                )
+                .and_then(|algo| {
+                    let alpha: f32 = 1.0;
+                    let beta: f32 = 0.0;
+                    let st = lt_sys::cublasLtMatmul(
+                        self.lt_handle,
+                        desc,
+                        &alpha as *const _ as *const _,
+                        a_ptr as *const _,
+                        a_layout,
+                        b_ptr as *const _,
+                        b_layout,
+                        &beta as *const _ as *const _,
+                        d_ptr as *const _,
+                        d_layout,
+                        d_ptr as *mut _,
+                        d_layout,
+                        &algo,
+                        ws_ptr as *mut _,
+                        ws_size,
+                        stream.cu_stream() as lt_sys::cudaStream_t,
+                    );
+                    if st == lt_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                        Ok(())
+                    } else {
+                        Err(TensorError::CudaDriver(format!("cublasLtMatmul MXFP8 status={st:?}")))
+                    }
+                });
+
+            let _ = lt_result::destroy_matrix_layout(a_layout);
+            let _ = lt_result::destroy_matrix_layout(b_layout);
+            let _ = lt_result::destroy_matrix_layout(d_layout);
+            let _ = lt_result::destroy_matmul_desc(desc);
+            res
+        }
+    }
+
     /// Row-major FP32 GEMM via `CudaBlasLT`: `c[m, n] = a[m, k] @ b[k, n]`.
     #[allow(clippy::too_many_arguments)]
     pub fn matmul_f32(
@@ -1151,5 +1363,96 @@ mod tests {
             "[ert-tensor Blackwell GEMM 128x [40,1536]x[6144,1536]^T] BF16 p50={bf_ms:.2} ms | FP8-E4M3 p50={fp8_ms:.2} ms ({:.2}x speedup)",
             bf_ms / fp8_ms
         );
+    }
+
+    #[test]
+    fn cuda_mxfp8_vec32_blackwell_gemm_parity() {
+        let rt = CudaRuntime::new(0).expect("CUDA init failed");
+        let (m, k, n) = (64usize, 1024usize, 8192usize); // pi0.5 gate_up shape!
+        let k_blocks = k / 32;
+
+        // Quantize matrix [rows, k] to MXFP8 (E4M3 + 128x4 swizzled UE8M0 scales)
+        let quantize_mxfp8 = |vals: &[f32], rows: usize| -> (Vec<u8>, Vec<u8>) {
+            let mut q = vec![0u8; rows * k];
+            let mut sc = vec![127u8; CudaRuntime::mxfp8_swizzled_scale_len(rows, k)];
+            for r in 0..rows {
+                for kb in 0..k_blocks {
+                    let base = r * k + kb * 32;
+                    let amax = vals[base..base + 32].iter().fold(0.0_f32, |a, &b| a.max(b.abs()));
+                    // UE8M0 exponent scale = 2^(e - 127) >= amax / 448.0
+                    let e_raw = if amax <= 1e-30 {
+                        0u8
+                    } else {
+                        let req = amax / 448.0;
+                        let exp = req.log2().ceil() as i32 + 127;
+                        exp.clamp(1, 254) as u8
+                    };
+                    let scale = if e_raw == 0 { 1.0 } else { f32::from_bits((e_raw as u32) << 23) };
+                    let inv = 1.0 / scale;
+                    sc[CudaRuntime::mxfp8_swizzle_offset(r, kb, k_blocks)] = e_raw;
+                    for j in 0..32 {
+                        let x = vals[base + j] * inv;
+                        let sign = if x.is_sign_negative() { 0x80u8 } else { 0u8 };
+                        let ax = x.abs().min(448.0);
+                        let code = if ax < 1.953125e-3 {
+                            sign | ((ax * 512.0).round() as u8).min(7)
+                        } else {
+                            let bits = ax.to_bits();
+                            let exp_f32 = ((bits >> 23) & 0xFF) as i32 - 127;
+                            let mant_f32 = bits & 0x7F_FFFF;
+                            let mut exp = exp_f32 + 7;
+                            let mut m3 = (mant_f32 + (1 << 19)) >> 20;
+                            if m3 >= 8 {
+                                m3 = 0;
+                                exp += 1;
+                            }
+                            if exp <= 0 {
+                                sign
+                            } else if exp > 15 || (exp == 15 && m3 >= 7) {
+                                sign | 0x7E
+                            } else {
+                                sign | (((exp as u8) << 3) | (m3 as u8 & 7))
+                            }
+                        };
+                        q[base + j] = code;
+                    }
+                }
+            }
+            (q, sc)
+        };
+
+        // Include 20x outliers to stress-test MXFP8 block-32 vs per-tensor FP8!
+        let x_f32: Vec<f32> = (0..m * k)
+            .map(|i| if i % 64 == 0 { 18.0 } else { ((i as f32) * 0.013).sin() * 0.8 })
+            .collect();
+        let w_f32: Vec<f32> = (0..n * k)
+            .map(|i| ((i as f32) * 0.007).cos() * 0.05)
+            .collect();
+
+        let (x_q, x_sc) = quantize_mxfp8(&x_f32, m);
+        let (w_q, w_sc) = quantize_mxfp8(&w_f32, n);
+
+        let d_xq = rt.stream().clone_htod(&x_q).unwrap();
+        let d_xsc = rt.stream().clone_htod(&x_sc).unwrap();
+        let d_wq = rt.stream().clone_htod(&w_q).unwrap();
+        let d_wsc = rt.stream().clone_htod(&w_sc).unwrap();
+        let mut d_out_mx = rt.stream().alloc_zeros::<half::bf16>(m * n).unwrap();
+
+        let d_xbf = rt.stream().clone_htod(&x_f32.iter().map(|&v| half::bf16::from_f32(v)).collect::<Vec<_>>()).unwrap();
+        let d_wbf = rt.stream().clone_htod(&w_f32.iter().map(|&v| half::bf16::from_f32(v)).collect::<Vec<_>>()).unwrap();
+        let mut d_out_bf = rt.stream().alloc_zeros::<half::bf16>(m * n).unwrap();
+
+        rt.linear_bf16(&d_xbf, &d_wbf, None, &mut d_out_bf, m, k, n).unwrap();
+        rt.linear_mxfp8_vec32(&d_xq, &d_xsc, &d_wq, &d_wsc, None, &mut d_out_mx, m, k, n).unwrap();
+        rt.synchronize().unwrap();
+
+        let h_bf: Vec<f32> = rt.stream().clone_dtoh(&d_out_bf).unwrap().into_iter().map(|v| v.to_f32()).collect();
+        let h_mx: Vec<f32> = rt.stream().clone_dtoh(&d_out_mx).unwrap().into_iter().map(|v| v.to_f32()).collect();
+
+        let sig: f64 = h_bf.iter().map(|&v| (v as f64).powi(2)).sum();
+        let noise: f64 = h_bf.iter().zip(&h_mx).map(|(&a, &b)| ((a - b) as f64).powi(2)).sum();
+        let snr = 10.0 * (sig / (noise + 1e-12)).log10();
+        println!("[ert-tensor Blackwell MXFP8 VEC32_UE8M0 GEMM [{m},{k}]x[{n},{k}]^T w/ 20x outliers] SNR={snr:.2} dB");
+        assert!(snr >= 28.0, "Blackwell MXFP8 VEC32_UE8M0 SNR too low: {snr:.2} dB");
     }
 }

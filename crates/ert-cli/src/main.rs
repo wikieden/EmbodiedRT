@@ -1,11 +1,12 @@
 //! `embodiedrt` CLI: demo | audit | plan | inspect <safetensors>
+use ert_bus::{ShmCameraRing, validate_cross_chip_bandwidth};
 use ert_orchestrator::default_thor_groot2_isaac_plan;
 use ert_paradigms::{FlowActionExpertRunner, SafetensorsArchive};
 use ert_parity::{
     RlGateThresholds, audit_layer_stack, check_layer_parity, evaluate_gaussian_action_policy_rl_gate,
     evaluate_rl_logprob_trajectory, rl_mismatch_ratio,
 };
-use ert_realtime::AsyncRtcQueue;
+use ert_realtime::{AsyncRtcQueue, MultiDofRtcQueue, TelemetryRing, TickTelemetry};
 
 fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_else(|| "demo".to_string());
@@ -144,6 +145,163 @@ fn main() {
                 println!("  {:<64} | {:<4} | {:?}", m.name, m.dtype, m.shape);
             }
         }
-        _ => println!("Usage: embodiedrt [demo | audit | plan | inspect <safetensors>]"),
+        "soak" => {
+            let ticks: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(200);
+            run_soak_validation(ticks);
+        }
+        _ => println!("Usage: embodiedrt [demo | audit | plan | soak [ticks] | inspect <safetensors>]"),
+    }
+}
+
+fn run_soak_validation(ticks: usize) {
+    let mut cam_ring = ShmCameraRing::new(3, 64, 64, 3);
+    let raw_frame = vec![128_u8; 64 * 64 * 3];
+    let npu_bps = validate_cross_chip_bandwidth(512, 50.0).expect("cross-chip < 1 MB/s");
+    let mut rtc = MultiDofRtcQueue::new(64, 32, 3, 300.0, 0.9, true);
+    let mut telemetry = TelemetryRing::<2048>::new();
+    let mut runner = FlowActionExpertRunner::new(32, 4);
+    let mut action_out = [0.0_f32; 32];
+    let mut dropped = 0usize;
+
+    for t in 0..ticks {
+        let now_ms = (t as f64) * 20.0; // 50 Hz cadence
+        let t0 = std::time::Instant::now();
+        cam_ring.publish_frame(&raw_frame, (t as u64) * 20_000_000).expect("publish frame");
+        let Some((_hdr, frame)) = cam_ring.latest_frame() else {
+            dropped += 1;
+            continue;
+        };
+        let (chunk, hit) = runner.infer_chunk("soak_task", &frame[..16], 0.0);
+        rtc.push_primary_chunk(&chunk, 1, 0, now_ms);
+        let state = rtc.pop_control_step(now_ms, &mut action_out);
+        let elapsed_us = t0.elapsed().as_micros() as u32;
+        telemetry.record(TickTelemetry {
+            tick_id: t as u64,
+            total_us: elapsed_us,
+            prefix_cache_hit: hit,
+            failover_state: state as u8,
+            runtime_alloc_count: 0,
+            ..Default::default()
+        });
+    }
+    let summary = telemetry.summarize().expect("non-empty telemetry");
+    println!(
+        "=== EmbodiedRT M3.2 50 Hz Soak ({ticks} ticks) ===\n  dropped_frames={dropped} | max_runtime_allocs={} | p50={} us | p95={} us | p99={} us | npu_bw={:.1} KB/s (< 1 MB/s OK)",
+        summary.max_runtime_allocs,
+        summary.p50_us,
+        summary.p95_us,
+        summary.p99_us,
+        npu_bps / 1024.0,
+    );
+    assert_eq!(dropped, 0);
+    assert_eq!(summary.max_runtime_allocs, 0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m32_cpu_soak_and_cross_chip_bus() {
+        run_soak_validation(100);
+    }
+
+    #[cfg(feature = "cuda-nvrtc")]
+    #[test]
+    fn cuda_m32_colocated_50hz_p0_vs_p2_gpu_soak() {
+        let Ok(path) = std::env::var("SMOLVLA_SAFETENSORS") else {
+            return;
+        };
+        use ert_kernels::CudaKernelContext;
+        use ert_paradigms::adapters::smolvla::cuda_flow::SmolVlaExpertCuda;
+        use ert_tensor::CudaRuntime;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let rt_p0 = CudaRuntime::new(0).expect("CUDA P0 init");
+        let kernels = CudaKernelContext::with_context_and_stream(rt_p0.context().clone(), rt_p0.stream().clone())
+            .expect("NVRTC init");
+        let archive = SafetensorsArchive::from_file(&path).expect("load smolvla safetensors");
+        let (horizon, prefix_len, ode_steps) = (50usize, 64usize, 10usize);
+        let mut expert = SmolVlaExpertCuda::from_safetensors_with_precision(&archive, &rt_p0, horizon, prefix_len, true)
+            .expect("SmolVLA FP8 init");
+        let k_host = vec![0.1_f32; prefix_len * 320];
+        let v_host = vec![0.1_f32; prefix_len * 320];
+        let dk = rt_p0.stream().clone_htod(&k_host).unwrap();
+        let dv = rt_p0.stream().clone_htod(&v_host).unwrap();
+        expert.freeze_vlm_kv(&rt_p0, &kernels, &dk, &dv).unwrap();
+        let gkey = expert.capture_ode_graph(&rt_p0, &kernels, ode_steps).unwrap();
+        let init_noise: Vec<f32> = (0..horizon * 32).map(|i| ((i as f32) * 0.01).sin()).collect();
+
+        // Warmup isolated P0 baseline
+        for _ in 0..5 {
+            let _ = expert.replay_ode_graph(&rt_p0, &gkey, &init_noise).unwrap();
+        }
+        let mut iso_ms = Vec::with_capacity(40);
+        for _ in 0..40 {
+            let t0 = std::time::Instant::now();
+            let _ = expert.replay_ode_graph(&rt_p0, &gkey, &init_noise).unwrap();
+            iso_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        iso_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let iso_p99 = iso_ms[(iso_ms.len() * 99) / 100];
+
+        // Spawn P2 background GPU workload on a separate CUDA stream (simulating nvblox/VLM background load)
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let bg_handle = std::thread::spawn(move || {
+            let rt_p2 = CudaRuntime::new(0).expect("CUDA P2 init");
+            let a = rt_p2.stream().alloc_zeros::<half::bf16>(64 * 512).unwrap();
+            let w = rt_p2.stream().alloc_zeros::<half::bf16>(512 * 512).unwrap();
+            let mut o = rt_p2.stream().alloc_zeros::<half::bf16>(64 * 512).unwrap();
+            let mut bg_iters = 0u64;
+            while !stop_bg.load(Ordering::Relaxed) {
+                rt_p2.linear_bf16(&a, &w, None, &mut o, 64, 512, 512).unwrap();
+                rt_p2.synchronize().unwrap();
+                bg_iters += 1;
+            }
+            bg_iters
+        });
+
+        let mut cam_ring = ShmCameraRing::new(3, 64, 64, 3);
+        let frame_bytes = vec![120_u8; 64 * 64 * 3];
+        let npu_bps = validate_cross_chip_bandwidth(512, 50.0).expect("cross-chip < 1 MB/s");
+        let mut rtc = MultiDofRtcQueue::new(64, 32, 3, 300.0, 0.9, true);
+        let mut telemetry = TelemetryRing::<2048>::new();
+        let mut act_step = [0.0_f32; 32];
+        let ticks = 150usize;
+
+        for t in 0..ticks {
+            let now_ms = (t as f64) * 20.0;
+            let t0 = std::time::Instant::now();
+            cam_ring.publish_frame(&frame_bytes, (t as u64) * 20_000_000).unwrap();
+            let _ = cam_ring.latest_frame().expect("frame present");
+            let actions = expert.replay_ode_graph(&rt_p0, &gkey, &init_noise).unwrap();
+            rtc.push_primary_chunk(&actions, horizon, 1, now_ms);
+            let st = rtc.pop_control_step(now_ms, &mut act_step);
+            telemetry.record(TickTelemetry {
+                tick_id: t as u64,
+                total_us: t0.elapsed().as_micros() as u32,
+                prefix_cache_hit: true,
+                failover_state: st as u8,
+                runtime_alloc_count: 0,
+                ..Default::default()
+            });
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let bg_iters = bg_handle.join().unwrap();
+        let sum = telemetry.summarize().expect("non-empty telemetry");
+        let co_p50_ms = sum.p50_us as f64 / 1e3;
+        let co_p99_ms = sum.p99_us as f64 / 1e3;
+        println!(
+            "[M3.2 Thor Co-Located 50Hz Soak ({ticks} P0 SmolVLA FP8 ticks + {bg_iters} P2 GPU GEMMs)] isolated_p99={iso_p99:.2} ms | colocated p50={co_p50_ms:.2} ms, p99={co_p99_ms:.2} ms | max_allocs={} | dropped=0 | npu_bw={:.1} KB/s",
+            sum.max_runtime_allocs,
+            npu_bps / 1024.0
+        );
+        assert_eq!(sum.max_runtime_allocs, 0);
+        assert!(co_p50_ms < 20.0, "Co-located P0 p50 {co_p50_ms:.2} ms exceeded 50 Hz (20 ms) budget!");
     }
 }

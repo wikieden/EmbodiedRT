@@ -1583,6 +1583,55 @@ extern "C" __global__ void gated_add_adarms_f32_to_fp8_kernel(
     }
 }
 
+// Fused warp-per-32-element BF16 -> Blackwell MXFP8 (E4M3 + 128x4 swizzled UE8M0 scales).
+// Each warp (32 lanes) processes one exact 32-element K-block with zero shared memory.
+extern "C" __global__ void bf16_to_mxfp8_vec32_kernel(
+    const unsigned short* __restrict__ x_bf16,
+    unsigned char* __restrict__ out_fp8,
+    unsigned char* __restrict__ out_scales_ue8m0,
+    int rows,
+    int k
+) {
+    int k_blocks = k >> 5;
+    int total_blocks = rows * k_blocks;
+    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warp_id >= total_blocks) return;
+
+    int row = warp_id / k_blocks;
+    int kb = warp_id % k_blocks;
+    int idx = row * k + (kb << 5) + lane;
+    float v = bf16_to_f32_val(x_bf16[idx]);
+    float amax = fabsf(v);
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float other = __shfl_xor_sync(0xFFFFFFFFu, amax, offset);
+        if (other > amax) amax = other;
+    }
+
+    unsigned char e_raw = 0;
+    float inv_scale = 1.0f;
+    if (amax > 1e-30f) {
+        float req = amax * (1.0f / 448.0f);
+        int exp_i = (int)ceilf(log2f(req)) + 127;
+        if (exp_i < 1) exp_i = 1;
+        if (exp_i > 254) exp_i = 254;
+        e_raw = (unsigned char)exp_i;
+        float sc = __int_as_float(exp_i << 23);
+        inv_scale = 1.0f / sc;
+    }
+    out_fp8[idx] = f32_to_fp8_e4m3_rn(v * inv_scale);
+
+    if (lane == 0) {
+        int k_tiles = (k_blocks + 3) >> 2;
+        int tile_r = row >> 7;
+        int tile_k = kb >> 2;
+        int r_in = row & 127;
+        int k_in = kb & 3;
+        int swz = ((tile_r * k_tiles + tile_k) << 9) + ((r_in & 31) << 4) + ((r_in >> 5) << 2) + k_in;
+        out_scales_ue8m0[swz] = e_raw;
+    }
+}
+
 // Fused packed QKV `[S, 3*nh*hd]` -> separate `q_hsd, k_hsd, v_hsd [nh, S, hd]` in 1 launch (replaces 3 in GR00T!).
 extern "C" __global__ void qkv_split_transpose_bf16_kernel(
     const unsigned short* __restrict__ qkv,
@@ -2225,6 +2274,7 @@ pub struct CudaKernelContext {
     fn_softmax_scaled_bf16: CudaFunction,
     fn_swiglu_packed_bf16: CudaFunction,
     fn_reglu_packed_bf16: CudaFunction,
+    fn_bf16_to_mxfp8_vec32: CudaFunction,
     fn_geglu_packed_bf16: CudaFunction,
     fn_rope_bf16_strided: CudaFunction,
     fn_qkv_split_rope_mqa_bf16: CudaFunction,
@@ -2307,6 +2357,7 @@ impl CudaKernelContext {
         let fn_softmax_scaled_bf16 = load("softmax_scaled_bf16_fp32acc_kernel")?;
         let fn_swiglu_packed_bf16 = load("swiglu_packed_bf16_fp32acc_kernel")?;
         let fn_reglu_packed_bf16 = load("reglu_packed_bf16_fp32acc_kernel")?;
+        let fn_bf16_to_mxfp8_vec32 = load("bf16_to_mxfp8_vec32_kernel")?;
         let fn_geglu_packed_bf16 = load("geglu_packed_bf16_fp32acc_kernel")?;
         let fn_rope_bf16_strided = load("rope_bf16_strided_inplace_kernel")?;
         let fn_qkv_split_rope_mqa_bf16 = load("qkv_split_rope_mqa_bf16_kernel")?;
@@ -2378,6 +2429,7 @@ impl CudaKernelContext {
             fn_softmax_scaled_bf16,
             fn_swiglu_packed_bf16,
             fn_reglu_packed_bf16,
+            fn_bf16_to_mxfp8_vec32,
             fn_geglu_packed_bf16,
             fn_rope_bf16_strided,
             fn_qkv_split_rope_mqa_bf16,
@@ -3174,6 +3226,27 @@ impl CudaKernelContext {
         let mut b = self.stream.launch_builder(&self.fn_swiglu_packed_bf16);
         b.arg(gate_up).arg(out).arg(&r_i).arg(&f_i);
         unsafe { b.launch(launch_cfg) }.map_err(|e| format!("launch swiglu_packed_bf16 failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Quantizes `[rows, k]` BF16 activations to Blackwell MXFP8 (`E4M3` + 128×4 swizzled `UE8M0` scales)
+    /// using 1 warp per 32-element K-block (zero shared memory).
+    pub fn bf16_to_mxfp8_vec32_cuda(
+        &self,
+        x_bf16: &CudaSlice<half::bf16>,
+        out_fp8: &mut CudaSlice<u8>,
+        out_scales_ue8m0: &mut CudaSlice<u8>,
+        rows: usize,
+        k: usize,
+    ) -> Result<(), String> {
+        let total_warps = (rows * (k / 32)) as u32;
+        let threads = total_warps * 32;
+        let grid = threads.div_ceil(256).max(1);
+        let (r_i, k_i) = (rows as i32, k as i32);
+        let cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_bf16_to_mxfp8_vec32);
+        b.arg(x_bf16).arg(out_fp8).arg(out_scales_ue8m0).arg(&r_i).arg(&k_i);
+        unsafe { b.launch(cfg) }.map_err(|e| format!("launch bf16_to_mxfp8_vec32 failed: {e}"))?;
         Ok(())
     }
 

@@ -8,7 +8,10 @@
 //!   5. `Motus 2.0` (`motus-robotics/Motus-2.0`, MoT VLM + Wan 2.2 + Action + Tactile)
 //!   6. `GR00T 2` (`nvidia/GR00T-2`, Day-1 bimanual + tactile WAM reserve)
 
+pub mod act_edge;
+pub mod ar_vla;
 pub mod cosmos_policy;
+pub mod dreamzero;
 pub mod groot2;
 pub mod groot_n17;
 pub mod motus2;
@@ -18,7 +21,10 @@ pub mod smolvla_full;
 #[cfg(feature = "cuda-nvrtc")]
 pub mod wam_cuda;
 
+pub use act_edge::{ActEdgeAdapter, ActEdgeFallbackRunner};
+pub use ar_vla::{OpenVlaOftAdapter, Pi0FastAdapter, SpeculativeArVlaRunner, SpeculativeDecodeOutput};
 pub use cosmos_policy::{CosmosPolicyAdapter, CosmosPolicyStepOutput, CosmosPolicyWamRunner};
+pub use dreamzero::{DreamZeroAdapter, DreamZeroStepOutput, DreamZeroWamRunner};
 pub use groot2::{BimanualActionStep, Groot2Adapter, Groot2Day1Runner};
 pub use groot_n17::GrootN17Adapter;
 pub use motus2::{Motus2Adapter, Motus2ExpertMask, Motus2StepOutput, Motus2WamRunner};
