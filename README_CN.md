@@ -4,6 +4,10 @@
 
 > **Rust-First 通用具身智能确定性推理框架、运行时与优化器（VLA / WAM / GR00T / Motus 2.0）**
 
+<p align="center">
+  <img src="benchmarks/embodiedrt_v010_benchmark_cn.png" alt="EmbodiedRT v0.1.0 Jetson Thor 实测对比海报" width="760" />
+</p>
+
 **核心定位 —— 具身原生推理框架 / 运行时 / 优化器，而非重复造通用 GEMM 轮子：**
 - **EmbodiedRT 是什么**：一个模型无关的通用**具身智能推理框架、确定性运行时与图/算子/精度优化器**（零拷贝视觉/触觉/KV/动作闭环编排、多服务 GPU+NPU 调度、50 Hz 异步 RTC 动作执行器与看门狗、训推一致性与 RL 门禁），内置最新开源 VLA（`SmolVLA`、`π0.5`、`OpenVLA-OFT`、`π0-FAST`）、世界动作模型 WAM（`Cosmos-Policy`、`Motubrain 2.0 Nano` / `Motus 2.0`、`DreamZero`）、NVIDIA `GR00T N1.7` 适配器，并为即将开源的 `GR00T 2` 预留 Day-1 接口。
 - **EmbodiedRT 不是什么**：我们**不**从零重写通用图编译器或底层 GEMM 库去和 `TensorRT`、`cuBLAS`、`FlashInfer` 硬碰硬；相反，`EmbodiedRT` 将它们（以及 NVIDIA `cutile-rs` / `CubeCL`）作为**可插拔执行后端**，专注于它们均未提供的具身原生实时运行时层。
