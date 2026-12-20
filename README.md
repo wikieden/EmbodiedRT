@@ -1,5 +1,7 @@
 # EmbodiedRT
 
+**English** | [简体中文](README_CN.md)
+
 > **General-Purpose Rust-First Embodied Inference Framework, Deterministic Runtime & Optimizer (VLA / WAM / GR00T / Motus 2.0)**
 
 **Positioning — General-Purpose Embodied Framework / Runtime / Optimizer, NOT another GEMM wheel:**
