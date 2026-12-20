@@ -1,17 +1,18 @@
 # syntax=docker/dockerfile:1
 FROM nvcr.io/nvidia/cuda:13.2.0-devel-ubuntu24.04@sha256:a5b6256e470196fc1d5f8f62139d57d3662867746dfe1cb352d7652024047020 AS build
 ENV DEBIAN_FRONTEND=noninteractive CARGO_HOME=/usr/local/cargo RUSTUP_HOME=/usr/local/rustup PATH=/usr/local/cargo/bin:$PATH
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates pkg-config build-essential && rm -rf /var/lib/apt/lists/* \
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates pkg-config build-essential jq && rm -rf /var/lib/apt/lists/* \
  && curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
 WORKDIR /src
 COPY Cargo.toml ./
 COPY crates ./crates
 RUN cargo generate-lockfile \
  && cargo build --locked --release -p ert-cli --features cuda-nvrtc \
- && cargo test --locked --release -p ert-tensor --features cuda-nvrtc --lib --no-run \
+ && cargo test --locked --release -p ert-tensor --features cuda-nvrtc --lib --no-run --message-format=json > /tmp/cargo-test.jsonl \
  && mkdir /out \
  && cp target/release/ert-cli /out/embodiedrt \
- && find target/release/deps -maxdepth 1 -type f -name 'ert_tensor-*' -perm -100 -exec cp {} /out/cuda-smoke \; \
+ && smoke="$(jq -ser '[.[] | select(.reason == "compiler-artifact" and .target.name == "ert_tensor" and .profile.test and .executable != null) | .executable] | if length == 1 then .[0] else error("expected one CUDA test executable") end' /tmp/cargo-test.jsonl)" \
+ && cp "$smoke" /out/cuda-smoke \
  && test -x /out/cuda-smoke
 
 FROM nvcr.io/nvidia/cuda:13.2.0-runtime-ubuntu24.04@sha256:5f070a8f89e13ce9247188d7ed71a77119ed44e8be360e53c9ae1719e3089ea0
