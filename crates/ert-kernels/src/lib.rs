@@ -1,6 +1,7 @@
 //! Unified train-infer kernels (CPU reference + CubeCL Metal/wgpu + cudarc NVRTC CUDA backends).
 #[cfg(feature = "cuda-nvrtc")]
 pub mod cuda_nvrtc;
+pub mod cutile_tile;
 pub mod norm;
 pub mod preproc;
 #[cfg(any(feature = "cubecl-wgpu", feature = "cubecl-cuda"))]

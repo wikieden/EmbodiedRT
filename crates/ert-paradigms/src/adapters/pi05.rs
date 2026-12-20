@@ -148,7 +148,13 @@ pub mod cuda_expert {
         vel_f32: CudaSlice<f32>,             // [H, 32]
         use_fp8: bool,
         fp8_scratch: CudaSlice<u8>,          // [H * FFN]
-        fp8_scale_norm: CudaSlice<f32>,      // [1]
+        // Per-layer calibrated FP8 activation scales (18 layers x 3 sites: in_norm, attn_out, post_norm)
+        in_scales: Vec<CudaSlice<f32>>,
+        in_inv_scales: Vec<f32>,
+        o_scales: Vec<CudaSlice<f32>>,
+        o_inv_scales: Vec<f32>,
+        post_scales: Vec<CudaSlice<f32>>,
+        post_inv_scales: Vec<f32>,
         graph_pool: CudaGraphPool,
     }
 
@@ -230,8 +236,14 @@ pub mod cuda_expert {
                 let uk = format!("{p}.mlp.up_proj.weight");
                 let dk = format!("{p}.mlp.down_proj.weight");
                 layers.push(ExpertLayerWeights {
-                    qkv_w: up_lin(&[&qk, &kk, &vk])?,
-                    o_w: up_lin(&[&ok])?,
+                    // Keep Attention Q/K/V/O projections in BF16 (protects Q/K Softmax & residual stream)
+                    // and quantize the dominant 8192-wide MLP gate+up projection to FP8-E4M3 (FP8-Mixed).
+                    qkv_w: LinearWeight::Bf16(
+                        archive
+                            .upload_concat_bf16(&[&qk, &kk, &vk], rt)
+                            .map_err(|e| format!("{e}"))?,
+                    ),
+                    o_w: LinearWeight::Bf16(up_bf16(&ok)?),
                     gate_up_w: up_lin(&[&gk, &uk])?,
                     // Keep GeGLU down_proj in BF16 (protects Gemma outlier channels across 180 layers!).
                     down_w: LinearWeight::Bf16(up_bf16(&dk)?),
@@ -275,6 +287,16 @@ pub mod cuda_expert {
             let alloc_f32 = |n: usize| stream.alloc_zeros::<f32>(n).map_err(|e| format!("alloc f32({n}): {e}"));
             let alloc_bf16 = |n: usize| stream.alloc_zeros::<half::bf16>(n).map_err(|e| format!("alloc bf16({n}): {e}"));
 
+            let mut in_scales = Vec::with_capacity(LAYERS);
+            let mut o_scales = Vec::with_capacity(LAYERS);
+            let mut post_scales = Vec::with_capacity(LAYERS);
+            let init_sc = 16.0_f32 / 448.0;
+            for _ in 0..LAYERS {
+                in_scales.push(stream.clone_htod(&[init_sc]).map_err(|e| format!("htod sc: {e}"))?);
+                o_scales.push(stream.clone_htod(&[init_sc]).map_err(|e| format!("htod sc: {e}"))?);
+                post_scales.push(stream.clone_htod(&[init_sc]).map_err(|e| format!("htod sc: {e}"))?);
+            }
+
             Ok(Self {
                 horizon,
                 prefix_len,
@@ -305,7 +327,12 @@ pub mod cuda_expert {
                 vel_f32: alloc_f32(horizon * ACTION_DIM)?,
                 use_fp8,
                 fp8_scratch: stream.alloc_zeros::<u8>(horizon * FFN).map_err(|e| format!("alloc fp8: {e}"))?,
-                fp8_scale_norm: stream.clone_htod(&[64.0_f32 / 448.0]).map_err(|e| format!("htod sc: {e}"))?,
+                in_scales,
+                in_inv_scales: vec![1.0 / init_sc; LAYERS],
+                o_scales,
+                o_inv_scales: vec![1.0 / init_sc; LAYERS],
+                post_scales,
+                post_inv_scales: vec![1.0 / init_sc; LAYERS],
                 graph_pool: CudaGraphPool::new(),
             })
         }
@@ -369,55 +396,116 @@ pub mod cuda_expert {
                 let in_mod = &self.step_mods[step_idx].in_mods[l];
                 let post_mod = &self.step_mods[step_idx].post_mods[l];
 
-                if self.use_fp8 {
-                    kernels.adarms_norm_f32_to_fp8_cuda(&self.x, in_mod, &mut self.fp8_scratch, h, HIDDEN, RMS_EPS, 7.0).map_err(map_k)?;
-                    let LinearWeight::Fp8(w) = &lw.qkv_w else { unreachable!() };
-                    rt.linear_fp8_e4m3(&self.fp8_scratch, &self.fp8_scale_norm, &w.data, &w.scale, None, &mut self.qkv_bf16, h, HIDDEN, QKV_DIM)?;
-                } else {
-                    kernels.adarms_norm_f32_to_bf16_cuda(&self.x, in_mod, &mut self.x_norm_bf16, h, HIDDEN, RMS_EPS).map_err(map_k)?;
-                    let LinearWeight::Bf16(w) = &lw.qkv_w else { unreachable!() };
-                    rt.linear_bf16(&self.x_norm_bf16, w, None, &mut self.qkv_bf16, h, HIDDEN, QKV_DIM)?;
+                match &lw.qkv_w {
+                    LinearWeight::Fp8(w) => {
+                        kernels
+                            .adarms_norm_f32_to_fp8_cuda(
+                                &self.x,
+                                in_mod,
+                                &mut self.fp8_scratch,
+                                h,
+                                HIDDEN,
+                                RMS_EPS,
+                                self.in_inv_scales[l],
+                            )
+                            .map_err(map_k)?;
+                        rt.linear_fp8_e4m3(
+                            &self.fp8_scratch,
+                            &self.in_scales[l],
+                            &w.data,
+                            &w.scale,
+                            None,
+                            &mut self.qkv_bf16,
+                            h,
+                            HIDDEN,
+                            QKV_DIM,
+                        )?;
+                    }
+                    LinearWeight::Bf16(w) => {
+                        kernels
+                            .adarms_norm_f32_to_bf16_cuda(&self.x, in_mod, &mut self.x_norm_bf16, h, HIDDEN, RMS_EPS)
+                            .map_err(map_k)?;
+                        rt.linear_bf16(&self.x_norm_bf16, w, None, &mut self.qkv_bf16, h, HIDDEN, QKV_DIM)?;
+                    }
                 }
-                kernels.qkv_split_rope_mqa_bf16_cuda(
-                    &self.qkv_bf16,
-                    &mut self.q_bf16,
-                    &mut self.k_joint_bf16[l],
-                    &mut self.v_joint_t_bf16[l],
-                    h,
-                    NUM_HEADS,
-                    HEAD_DIM,
-                    self.prefix_len,
-                    ROPE_THETA,
-                ).map_err(map_k)?;
+                kernels
+                    .qkv_split_rope_mqa_bf16_cuda(
+                        &self.qkv_bf16,
+                        &mut self.q_bf16,
+                        &mut self.k_joint_bf16[l],
+                        &mut self.v_joint_t_bf16[l],
+                        h,
+                        NUM_HEADS,
+                        HEAD_DIM,
+                        self.prefix_len,
+                        ROPE_THETA,
+                    )
+                    .map_err(map_k)?;
 
                 let m_q = h * NUM_HEADS;
                 rt.linear_bf16(&self.q_bf16, &self.k_joint_bf16[l], None, &mut self.scores_bf16, m_q, HEAD_DIM, seq_k)?;
-                kernels.softmax_scaled_bf16_fp32acc_cuda(
-                    &self.scores_bf16,
-                    &mut self.probs_bf16,
-                    m_q,
-                    seq_k,
-                    1.0 / (HEAD_DIM as f32).sqrt(),
-                ).map_err(map_k)?;
+                kernels
+                    .softmax_scaled_bf16_fp32acc_cuda(
+                        &self.scores_bf16,
+                        &mut self.probs_bf16,
+                        m_q,
+                        seq_k,
+                        1.0 / (HEAD_DIM as f32).sqrt(),
+                    )
+                    .map_err(map_k)?;
                 rt.linear_bf16(&self.probs_bf16, &self.v_joint_t_bf16[l], None, &mut self.attn_bf16, m_q, seq_k, HEAD_DIM)?;
                 match &lw.o_w {
                     LinearWeight::Bf16(w) => rt.linear_bf16(&self.attn_bf16, w, None, &mut self.o_bf16, h, Q_DIM, HIDDEN)?,
                     LinearWeight::Fp8(w) => {
-                        kernels.bf16_to_fp8_static_cuda(&self.attn_bf16, &mut self.fp8_scratch, h * Q_DIM, 7.0).map_err(map_k)?;
-                        rt.linear_fp8_e4m3(&self.fp8_scratch, &self.fp8_scale_norm, &w.data, &w.scale, None, &mut self.o_bf16, h, Q_DIM, HIDDEN)?;
+                        kernels
+                            .bf16_to_fp8_static_cuda(&self.attn_bf16, &mut self.fp8_scratch, h * Q_DIM, self.o_inv_scales[l])
+                            .map_err(map_k)?;
+                        rt.linear_fp8_e4m3(
+                            &self.fp8_scratch,
+                            &self.o_scales[l],
+                            &w.data,
+                            &w.scale,
+                            None,
+                            &mut self.o_bf16,
+                            h,
+                            Q_DIM,
+                            HIDDEN,
+                        )?;
                     }
                 }
-                kernels.gated_add_bf16_to_f32_inplace_cuda(&mut self.x, &self.o_bf16, in_mod, h, HIDDEN).map_err(map_k)?;
 
-                // 1 fused Gate+Up GEMM (FP8 or BF16) + packed GeGLU + BF16 down_proj (outlier-safe)!
+                // Fused GatedAdd + AdaRMSNorm(->FP8 or ->BF16) + Gate+Up GEMM + packed GeGLU + BF16 down_proj!
                 match (&lw.gate_up_w, &lw.down_w) {
                     (LinearWeight::Fp8(w1), LinearWeight::Bf16(w2)) => {
-                        kernels.adarms_norm_f32_to_fp8_cuda(&self.x, post_mod, &mut self.fp8_scratch, h, HIDDEN, RMS_EPS, 7.0).map_err(map_k)?;
-                        rt.linear_fp8_e4m3(&self.fp8_scratch, &self.fp8_scale_norm, &w1.data, &w1.scale, None, &mut self.mlp_gate_up, h, HIDDEN, 2 * FFN)?;
+                        kernels
+                            .gated_add_adarms_f32_to_fp8_cuda(
+                                &mut self.x,
+                                &self.o_bf16,
+                                in_mod,
+                                post_mod,
+                                &mut self.fp8_scratch,
+                                h,
+                                HIDDEN,
+                                RMS_EPS,
+                                self.post_inv_scales[l],
+                            )
+                            .map_err(map_k)?;
+                        rt.linear_fp8_e4m3(
+                            &self.fp8_scratch,
+                            &self.post_scales[l],
+                            &w1.data,
+                            &w1.scale,
+                            None,
+                            &mut self.mlp_gate_up,
+                            h,
+                            HIDDEN,
+                            2 * FFN,
+                        )?;
                         kernels.geglu_packed_bf16_fp32acc_cuda(&self.mlp_gate_up, &mut self.mlp_act, h, FFN).map_err(map_k)?;
                         rt.linear_bf16(&self.mlp_act, w2, None, &mut self.mlp_out, h, FFN, HIDDEN)?;
                     }
                     (LinearWeight::Bf16(w1), LinearWeight::Bf16(w2)) => {
+                        kernels.gated_add_bf16_to_f32_inplace_cuda(&mut self.x, &self.o_bf16, in_mod, h, HIDDEN).map_err(map_k)?;
                         kernels.adarms_norm_f32_to_bf16_cuda(&self.x, post_mod, &mut self.x_norm_bf16, h, HIDDEN, RMS_EPS).map_err(map_k)?;
                         rt.linear_bf16(&self.x_norm_bf16, w1, None, &mut self.mlp_gate_up, h, HIDDEN, 2 * FFN)?;
                         kernels.geglu_packed_bf16_fp32acc_cuda(&self.mlp_gate_up, &mut self.mlp_act, h, FFN).map_err(map_k)?;
@@ -451,6 +539,102 @@ pub mod cuda_expert {
             Ok(())
         }
 
+        /// Runs a 1-shot per-layer activation `amax` calibration pass (outside `CudaGraph`)
+        /// so each of the 18 AdaRMSNorm layers uses ~87% of FP8 E4M3 dynamic range with ZERO runtime overhead.
+        fn calibrate_fp8_scales(
+            &mut self,
+            rt: &CudaRuntime,
+            kernels: &CudaKernelContext,
+        ) -> Result<(), String> {
+            let h = self.horizon;
+            let seq_k = self.prefix_len + h;
+            let dt = -1.0f32 / (self.ode_steps as f32);
+            let mut in_max = vec![1e-3_f32; LAYERS];
+            let mut o_max = vec![1e-3_f32; LAYERS];
+            let mut post_max = vec![1e-3_f32; LAYERS];
+
+            // Seed actions with representative unit-scale noise for calibration
+            let cal_noise: Vec<f32> = (0..h * ACTION_DIM).map(|i| ((i as f32) * 0.01).sin()).collect();
+            rt.stream().memcpy_htod(&cal_noise, &mut self.actions).map_err(|e| e.to_string())?;
+
+            for s in 0..self.ode_steps {
+                kernels.f32_to_bf16_cuda(&self.actions, &mut self.actions_bf16, h * ACTION_DIM)?;
+                rt.linear_bf16(&self.actions_bf16, &self.action_in_w, Some(&self.action_in_b), &mut self.x_norm_bf16, h, ACTION_DIM, HIDDEN)
+                    .map_err(|e| e.to_string())?;
+                kernels.bf16_to_f32_cuda(&self.x_norm_bf16, &mut self.x, h * HIDDEN)?;
+
+                for l in 0..LAYERS {
+                    let lw = &self.layers[l];
+                    let in_mod = &self.step_mods[s].in_mods[l];
+                    let post_mod = &self.step_mods[s].post_mods[l];
+
+                    kernels.adarms_norm_f32_to_bf16_cuda(&self.x, in_mod, &mut self.x_norm_bf16, h, HIDDEN, RMS_EPS)?;
+                    match &lw.qkv_w {
+                        LinearWeight::Fp8(w) => {
+                            let a_in = kernels.measure_bf16_amax_cuda(&self.x_norm_bf16, h * HIDDEN)?;
+                            in_max[l] = in_max[l].max(a_in);
+                            let sc_in = (in_max[l] * 1.15 / 448.0).max(1e-6);
+                            rt.stream().memcpy_htod(&[sc_in], &mut self.in_scales[l]).map_err(|e| e.to_string())?;
+                            self.in_inv_scales[l] = 1.0 / sc_in;
+                            kernels.bf16_to_fp8_static_cuda(&self.x_norm_bf16, &mut self.fp8_scratch, h * HIDDEN, self.in_inv_scales[l])?;
+                            rt.linear_fp8_e4m3(&self.fp8_scratch, &self.in_scales[l], &w.data, &w.scale, None, &mut self.qkv_bf16, h, HIDDEN, QKV_DIM)
+                                .map_err(|e| e.to_string())?;
+                        }
+                        LinearWeight::Bf16(w) => {
+                            rt.linear_bf16(&self.x_norm_bf16, w, None, &mut self.qkv_bf16, h, HIDDEN, QKV_DIM)
+                                .map_err(|e| e.to_string())?;
+                        }
+                    }
+
+                    kernels.qkv_split_rope_mqa_bf16_cuda(&self.qkv_bf16, &mut self.q_bf16, &mut self.k_joint_bf16[l], &mut self.v_joint_t_bf16[l], h, NUM_HEADS, HEAD_DIM, self.prefix_len, ROPE_THETA)?;
+                    let m_q = h * NUM_HEADS;
+                    rt.linear_bf16(&self.q_bf16, &self.k_joint_bf16[l], None, &mut self.scores_bf16, m_q, HEAD_DIM, seq_k).map_err(|e| e.to_string())?;
+                    kernels.softmax_scaled_bf16_fp32acc_cuda(&self.scores_bf16, &mut self.probs_bf16, m_q, seq_k, 1.0 / (HEAD_DIM as f32).sqrt())?;
+                    rt.linear_bf16(&self.probs_bf16, &self.v_joint_t_bf16[l], None, &mut self.attn_bf16, m_q, seq_k, HEAD_DIM).map_err(|e| e.to_string())?;
+
+                    match &lw.o_w {
+                        LinearWeight::Fp8(wo) => {
+                            let a_o = kernels.measure_bf16_amax_cuda(&self.attn_bf16, h * Q_DIM)?;
+                            o_max[l] = o_max[l].max(a_o);
+                            let sc_o = (o_max[l] * 1.15 / 448.0).max(1e-6);
+                            rt.stream().memcpy_htod(&[sc_o], &mut self.o_scales[l]).map_err(|e| e.to_string())?;
+                            self.o_inv_scales[l] = 1.0 / sc_o;
+                            kernels.bf16_to_fp8_static_cuda(&self.attn_bf16, &mut self.fp8_scratch, h * Q_DIM, self.o_inv_scales[l])?;
+                            rt.linear_fp8_e4m3(&self.fp8_scratch, &self.o_scales[l], &wo.data, &wo.scale, None, &mut self.o_bf16, h, Q_DIM, HIDDEN)
+                                .map_err(|e| e.to_string())?;
+                        }
+                        LinearWeight::Bf16(wo) => {
+                            rt.linear_bf16(&self.attn_bf16, wo, None, &mut self.o_bf16, h, Q_DIM, HIDDEN)
+                                .map_err(|e| e.to_string())?;
+                        }
+                    }
+
+                    kernels.gated_add_bf16_to_f32_inplace_cuda(&mut self.x, &self.o_bf16, in_mod, h, HIDDEN)?;
+                    kernels.adarms_norm_f32_to_bf16_cuda(&self.x, post_mod, &mut self.x_norm_bf16, h, HIDDEN, RMS_EPS)?;
+                    let a_p = kernels.measure_bf16_amax_cuda(&self.x_norm_bf16, h * HIDDEN)?;
+                    post_max[l] = post_max[l].max(a_p);
+                    let sc_p = (post_max[l] * 1.15 / 448.0).max(1e-6);
+                    rt.stream().memcpy_htod(&[sc_p], &mut self.post_scales[l]).map_err(|e| e.to_string())?;
+                    self.post_inv_scales[l] = 1.0 / sc_p;
+                    kernels.bf16_to_fp8_static_cuda(&self.x_norm_bf16, &mut self.fp8_scratch, h * HIDDEN, self.post_inv_scales[l])?;
+                    let LinearWeight::Fp8(w1) = &lw.gate_up_w else { unreachable!() };
+                    let LinearWeight::Bf16(w2) = &lw.down_w else { unreachable!() };
+                    rt.linear_fp8_e4m3(&self.fp8_scratch, &self.post_scales[l], &w1.data, &w1.scale, None, &mut self.mlp_gate_up, h, HIDDEN, 2 * FFN)
+                        .map_err(|e| e.to_string())?;
+                    kernels.geglu_packed_bf16_fp32acc_cuda(&self.mlp_gate_up, &mut self.mlp_act, h, FFN)?;
+                    rt.linear_bf16(&self.mlp_act, w2, None, &mut self.mlp_out, h, FFN, HIDDEN).map_err(|e| e.to_string())?;
+                    kernels.gated_add_bf16_to_f32_inplace_cuda(&mut self.x, &self.mlp_out, post_mod, h, HIDDEN)?;
+                }
+
+                kernels.adarms_norm_f32_to_bf16_cuda(&self.x, &self.step_mods[s].final_mod, &mut self.x_norm_bf16, h, HIDDEN, RMS_EPS)?;
+                rt.linear_bf16(&self.x_norm_bf16, &self.action_out_w, Some(&self.action_out_b), &mut self.vel_bf16, h, HIDDEN, ACTION_DIM)
+                    .map_err(|e| e.to_string())?;
+                kernels.bf16_to_f32_cuda(&self.vel_bf16, &mut self.vel_f32, h * ACTION_DIM)?;
+                kernels.add_inplace_fp32_cuda(&mut self.actions, &self.vel_f32, dt, h * ACTION_DIM)?;
+            }
+            Ok(())
+        }
+
         /// Captures the entire `ode_steps` x 18-layer Flow ODE into ONE `CudaGraph`.
         pub fn capture_ode_graph(
             &mut self,
@@ -463,6 +647,9 @@ pub mod cuda_expert {
                 ode_steps: self.ode_steps,
             };
             let dt = -1.0f32 / (self.ode_steps as f32);
+            if self.use_fp8 {
+                self.calibrate_fp8_scales(rt, kernels)?;
+            }
             // Warmup once outside capture so cublasLt heuristics are initialized.
             for s in 0..self.ode_steps {
                 self.run_ode_step(rt, kernels, s, dt).map_err(|e| e.to_string())?;

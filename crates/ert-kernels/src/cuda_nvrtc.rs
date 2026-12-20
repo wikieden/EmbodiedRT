@@ -1478,6 +1478,92 @@ extern "C" __global__ void add_layernorm_no_affine_f32_to_bf16_kernel(
     }
 }
 
+// Fused residual add (FP32 += BF16) + RMSNorm -> FP8 E4M3 directly (eliminates 160 launches in SmolVLA FP8!).
+extern "C" __global__ void add_rmsnorm_f32_to_fp8_kernel(
+    float* __restrict__ h,
+    const unsigned short* __restrict__ delta_bf16,
+    const float* __restrict__ gamma,
+    unsigned char* __restrict__ out_fp8,
+    int hidden,
+    float eps,
+    float inv_scale
+) {
+    __shared__ float smem[32];
+    int row = blockIdx.x;
+    int base = row * hidden;
+    float local_sq = 0.0f;
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        float v = h[base + col] + bf16_to_f32_val(delta_bf16[base + col]);
+        h[base + col] = v;
+        local_sq += v * v;
+    }
+    float inv_rms = rsqrtf(block_reduce_sum_fp32(local_sq, smem) / (float)hidden + eps);
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        out_fp8[base + col] = f32_to_fp8_e4m3_rn(h[base + col] * inv_rms * gamma[col] * inv_scale);
+    }
+}
+
+// Fused residual add (FP32 += BF16) + LayerNorm(no affine) -> FP8 E4M3 directly (for GR00T N1.7 FP8!).
+extern "C" __global__ void add_layernorm_no_affine_f32_to_fp8_kernel(
+    float* __restrict__ h,
+    const unsigned short* __restrict__ delta_bf16,
+    unsigned char* __restrict__ out_fp8,
+    int hidden,
+    float eps,
+    float inv_scale
+) {
+    __shared__ float smem[32];
+    int row = blockIdx.x;
+    int base = row * hidden;
+    float local_sum = 0.0f;
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        float v = h[base + col] + bf16_to_f32_val(delta_bf16[base + col]);
+        h[base + col] = v;
+        local_sum += v;
+    }
+    float mean = block_reduce_sum_fp32(local_sum, smem) / (float)hidden;
+    float local_var = 0.0f;
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        float d = h[base + col] - mean;
+        local_var += d * d;
+    }
+    float inv_std = rsqrtf(block_reduce_sum_fp32(local_var, smem) / (float)hidden + eps);
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        out_fp8[base + col] = f32_to_fp8_e4m3_rn((h[base + col] - mean) * inv_std * inv_scale);
+    }
+}
+
+// Fused gated residual add (FP32 += gate * BF16) + AdaRMSNorm -> FP8 E4M3 directly (for pi0.5 FP8!).
+extern "C" __global__ void gated_add_adarms_f32_to_fp8_kernel(
+    float* __restrict__ h,
+    const unsigned short* __restrict__ delta_bf16,
+    const float* __restrict__ prev_mod_3d,
+    const float* __restrict__ next_mod_3d,
+    unsigned char* __restrict__ out_fp8,
+    int hidden,
+    float eps,
+    float inv_scale
+) {
+    __shared__ float smem[32];
+    int row = blockIdx.x;
+    int base = row * hidden;
+    const float* prev_gate = prev_mod_3d + 2 * hidden;
+    float local_sq = 0.0f;
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        float v = h[base + col] + prev_gate[col] * bf16_to_f32_val(delta_bf16[base + col]);
+        h[base + col] = v;
+        local_sq += v * v;
+    }
+    float inv_rms = rsqrtf(block_reduce_sum_fp32(local_sq, smem) / (float)hidden + eps);
+    const float* scale = next_mod_3d;
+    const float* shift = next_mod_3d + hidden;
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        float normed = h[base + col] * inv_rms;
+        float v = (normed * (1.0f + scale[col]) + shift[col]) * inv_scale;
+        out_fp8[base + col] = f32_to_fp8_e4m3_rn(v);
+    }
+}
+
 // Fused packed QKV `[S, 3*nh*hd]` -> separate `q_hsd, k_hsd, v_hsd [nh, S, hd]` in 1 launch (replaces 3 in GR00T!).
 extern "C" __global__ void qkv_split_transpose_bf16_kernel(
     const unsigned short* __restrict__ qkv,
@@ -2142,6 +2228,9 @@ pub struct CudaKernelContext {
     fn_add_ln_no_affine_to_bf16: CudaFunction,
     fn_qkv_split_transpose_bf16: CudaFunction,
     fn_qkv_rope_transpose_bf16: CudaFunction,
+    fn_add_rmsnorm_to_fp8: CudaFunction,
+    fn_add_ln_no_affine_to_fp8: CudaFunction,
+    fn_gated_add_adarms_to_fp8: CudaFunction,
     amax_scratch_i32: CudaSlice<i32>,
     dummy_f32: CudaSlice<f32>,
 }
@@ -2220,6 +2309,9 @@ impl CudaKernelContext {
         let fn_add_ln_no_affine_to_bf16 = load("add_layernorm_no_affine_f32_to_bf16_kernel")?;
         let fn_qkv_split_transpose_bf16 = load("qkv_split_transpose_bf16_kernel")?;
         let fn_qkv_rope_transpose_bf16 = load("qkv_rope_transpose_bf16_kernel")?;
+        let fn_add_rmsnorm_to_fp8 = load("add_rmsnorm_f32_to_fp8_kernel")?;
+        let fn_add_ln_no_affine_to_fp8 = load("add_layernorm_no_affine_f32_to_fp8_kernel")?;
+        let fn_gated_add_adarms_to_fp8 = load("gated_add_adarms_f32_to_fp8_kernel")?;
         let amax_scratch_i32 = stream
             .alloc_zeros::<i32>(1)
             .map_err(|e| format!("alloc amax_scratch_i32 failed: {e}"))?;
@@ -2287,6 +2379,9 @@ impl CudaKernelContext {
             fn_add_ln_no_affine_to_bf16,
             fn_qkv_split_transpose_bf16,
             fn_qkv_rope_transpose_bf16,
+            fn_add_rmsnorm_to_fp8,
+            fn_add_ln_no_affine_to_fp8,
+            fn_gated_add_adarms_to_fp8,
             amax_scratch_i32,
             dummy_f32,
         })
@@ -3504,5 +3599,94 @@ impl CudaKernelContext {
         b.arg(qkv).arg(q_hsd).arg(k_hsd).arg(v_hsd).arg(&sl).arg(&nh).arg(&nkvh).arg(&hd).arg(&theta_base);
         unsafe { b.launch(cfg) }.map_err(|e| format!("launch qkv_rope_transpose_bf16 failed: {e}"))?;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_rmsnorm_f32_to_fp8_cuda(
+        &self,
+        h: &mut CudaSlice<f32>,
+        delta_bf16: &CudaSlice<half::bf16>,
+        gamma: &CudaSlice<f32>,
+        out_fp8: &mut CudaSlice<u8>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        inv_scale: f32,
+    ) -> Result<(), String> {
+        let h_i = hidden as i32;
+        let cfg = LaunchConfig { grid_dim: (rows as u32, 1, 1), block_dim: (NORM_BLOCK, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_add_rmsnorm_to_fp8);
+        b.arg(h).arg(delta_bf16).arg(gamma).arg(out_fp8).arg(&h_i).arg(&eps).arg(&inv_scale);
+        unsafe { b.launch(cfg) }.map_err(|e| format!("launch add_rmsnorm_f32_to_fp8 failed: {e}"))?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_layernorm_no_affine_f32_to_fp8_cuda(
+        &self,
+        h: &mut CudaSlice<f32>,
+        delta_bf16: &CudaSlice<half::bf16>,
+        out_fp8: &mut CudaSlice<u8>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        inv_scale: f32,
+    ) -> Result<(), String> {
+        let h_i = hidden as i32;
+        let cfg = LaunchConfig { grid_dim: (rows as u32, 1, 1), block_dim: (NORM_BLOCK, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_add_ln_no_affine_to_fp8);
+        b.arg(h).arg(delta_bf16).arg(out_fp8).arg(&h_i).arg(&eps).arg(&inv_scale);
+        unsafe { b.launch(cfg) }.map_err(|e| format!("launch add_ln_no_affine_f32_to_fp8 failed: {e}"))?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gated_add_adarms_f32_to_fp8_cuda(
+        &self,
+        h: &mut CudaSlice<f32>,
+        delta_bf16: &CudaSlice<half::bf16>,
+        prev_mod_3d: &CudaSlice<f32>,
+        next_mod_3d: &CudaSlice<f32>,
+        out_fp8: &mut CudaSlice<u8>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        inv_scale: f32,
+    ) -> Result<(), String> {
+        let h_i = hidden as i32;
+        let cfg = LaunchConfig { grid_dim: (rows as u32, 1, 1), block_dim: (NORM_BLOCK, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_gated_add_adarms_to_fp8);
+        b.arg(h)
+            .arg(delta_bf16)
+            .arg(prev_mod_3d)
+            .arg(next_mod_3d)
+            .arg(out_fp8)
+            .arg(&h_i)
+            .arg(&eps)
+            .arg(&inv_scale);
+        unsafe { b.launch(cfg) }.map_err(|e| format!("launch gated_add_adarms_f32_to_fp8 failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Computes exact per-tensor `amax = max(|x|)` of a BF16 device buffer (used for 1-shot FP8 scale calibration).
+    pub fn measure_bf16_amax_cuda(&self, x_bf16: &CudaSlice<half::bf16>, n: usize) -> Result<f32, String> {
+        let n_i = n as i32;
+        let z_cfg = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (1, 1, 1), shared_mem_bytes: 0 };
+        let mut zb = self.stream.launch_builder(&self.fn_zero_i32);
+        zb.arg(&self.amax_scratch_i32);
+        unsafe { zb.launch(z_cfg) }.map_err(|e| format!("launch zero_i32 failed: {e}"))?;
+
+        let grid = (n as u32).div_ceil(1024).clamp(1, 256);
+        let cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut ab = self.stream.launch_builder(&self.fn_amax_bf16);
+        ab.arg(x_bf16).arg(&self.amax_scratch_i32).arg(&n_i);
+        unsafe { ab.launch(cfg) }.map_err(|e| format!("launch amax_bf16 failed: {e}"))?;
+
+        self.stream.synchronize().map_err(|e| format!("sync amax: {e}"))?;
+        let host = self
+            .stream
+            .clone_dtoh(&self.amax_scratch_i32)
+            .map_err(|e| format!("dtoh amax: {e}"))?;
+        Ok(f32::from_bits(host[0] as u32))
     }
 }

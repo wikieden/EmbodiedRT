@@ -646,14 +646,20 @@ pub mod cuda_flow {
                             )?;
                         }
                     }
-                    // Fused Add+RMSNorm + Gate+Up GEMM + packed SwiGLU MLP + BF16 down_proj
+                    // Fused Add+RMSNorm(->FP8 or ->BF16) + Gate+Up GEMM + packed SwiGLU MLP + BF16 down_proj
                     match (&layer.gate_up_proj, &layer.down_proj) {
                         (LinearWeight::Fp8(w1), LinearWeight::Bf16(w2)) => {
                             kernels
-                                .add_bf16_to_f32_inplace_cuda(&mut self.h_buf, &self.attn_out_bf16, h * d)
-                                .map_err(map_k)?;
-                            kernels
-                                .rmsnorm_f32_to_fp8_cuda(&self.h_buf, &layer.post_norm, &mut self.fp8_scratch, h, d, 1e-5, 28.0)
+                                .add_rmsnorm_f32_to_fp8_cuda(
+                                    &mut self.h_buf,
+                                    &self.attn_out_bf16,
+                                    &layer.post_norm,
+                                    &mut self.fp8_scratch,
+                                    h,
+                                    d,
+                                    1e-5,
+                                    28.0,
+                                )
                                 .map_err(map_k)?;
                             rt.linear_fp8_e4m3(
                                 &self.fp8_scratch,

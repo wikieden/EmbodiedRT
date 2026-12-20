@@ -481,14 +481,19 @@ pub mod cuda_dit {
                             )?;
                         }
                     }
-                    // FFN: fused Add+LayerNorm -> Linear+GELU epilogue (BF16) or FP8 -> Linear + residual
+                    // FFN: fused Add+LayerNorm(->FP8 or ->BF16) -> Linear+GELU -> Linear + residual
                     match (&blk.ff1_w, &blk.ff2_w) {
                         (LinearWeight::Fp8(w1), LinearWeight::Fp8(w2)) => {
                             kernels
-                                .add_bf16_to_f32_inplace_cuda(&mut self.h_f32, &self.attn_out_bf16, h * d)
-                                .map_err(map_k)?;
-                            kernels
-                                .layernorm_no_affine_f32_to_fp8_cuda(&self.h_f32, &mut self.fp8_scratch, h, d, 1e-6, 28.0)
+                                .add_layernorm_no_affine_f32_to_fp8_cuda(
+                                    &mut self.h_f32,
+                                    &self.attn_out_bf16,
+                                    &mut self.fp8_scratch,
+                                    h,
+                                    d,
+                                    1e-6,
+                                    28.0,
+                                )
                                 .map_err(map_k)?;
                             rt.linear_fp8_e4m3(
                                 &self.fp8_scratch,
