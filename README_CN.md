@@ -169,6 +169,7 @@ docker run --rm --network none --runtime=nvidia \
   - **NVIDIA `GR00T 2` Day-1 接入**：官方权重开源当天直接通过 `Groot2Adapter` 绑定并发布 Thor 真机性能与精度报告。
   - **真机通信与硬件示例**：端到端 `zenoh` SHM + Isaac ROS NITROS 零拷贝相机/关节接入，提供 LeRobot SO-100/101、ALOHA、Astribot S1、Unitree G1 真机闭环示例。
   - **AR 与 14B WAM 真权重评测**：补齐 `OpenVLA-OFT`、`π0-FAST`（投机解码）与 `DreamZero`（14B Wan-DiT）真权重实测。
+- **计划中 · AMD Radeon 和 Mac M 系列 GPU：** AMD 先验证 Linux GPU 推理，评估 ROCm/HIP 和 Vulkan；Mac 从 M5 Max 已验证的 Metal 算子扩展到端到端 GPU 推理，再逐步验证其他 M 系列机型。真权重精度与硬件验收口径见 [Phase 4](docs/ROADMAP.md#phase-4--amd-radeon-and-apple-m-series-gpu-inference-planned)，暂无承诺版本或日期。
 - **`v1.0` · 生产级分发与持续真机硬件 CI**
   - 发布 `crates.io` 包与 `pip install embodiedrt` 预编译轮子（Jetson Thor `aarch64` / `x86_64` CUDA / macOS Apple Silicon）。
   - 建立 Jetson Thor + Apple Silicon 真机持续回归门禁 CI，每个 PR 自动卡口 `p99`、`SNR ≥ 30 dB`、GRPO/PPO `KL < 1e-3` 与 `Perf/Watt`。

@@ -1,4 +1,4 @@
-# EmbodiedRT Engineering Roadmap & Milestones (Phase 0 → Phase 3)
+# EmbodiedRT Engineering Roadmap & Milestones (Phases 0–4)
 
 > Actionable delivery checklist explicitly separating **macOS Apple Silicon (Metal/CPU)** verification from **Jetson Thor (`thor57`, CUDA 13.2, `aarch64`)** verification. Passing on one platform never implies passing on the other.
 
@@ -114,6 +114,20 @@ Assumes active development on local macOS (`Apple M5 Max` for fast pure-Rust + M
 | **Weeks 19–20** | **M3.1b** | `ert-paradigms`, `ert-realtime` | AR VLA (`OpenVLA-OFT` / `π0-FAST`), Edge fallback (`ACT`, wired to watchdog `LocalFallback`), `DreamZero`, & `GR00T 2` Day-1 binding on release | All 4 paradigms covered under unified `ModelAdapter`; `ACT p99 ≤ 10 ms` |
 | **Weeks 21–22** | **M3.2** | `ert-orchestrator`, `ert-bus`, `ert-realtime` | 10-min 50 Hz co-located soak test on `thor57` + Zenoh cross-chip `< 1 MB/s` offload validation | P0 `p99 jitter < 10%`, `0` dropped frames, `cudaMalloc = 0`, `< 1 MB/s` cross-chip |
 | **Weeks 23–24** | **M3.3** | `benchmarks/`, `examples/`, CI | Public 5-model Thor leaderboard (vs. TensorRT 10.16.2 & PyTorch 2.11, precision-labeled), Thor `Dockerfile`, Rust/Python examples; tag `v1.0.0` | Reproducible benchmarks & one-command Thor deployment verified end-to-end |
+
+---
+
+## Phase 4 · AMD Radeon and Apple M-series GPU Inference (Planned)
+
+**Goal:** Add a validated non-CUDA inference path while retaining Jetson Thor as the CUDA reference. This phase has no committed release date or performance targets.
+
+| Milestone | Scope | Exit gate |
+|---|---|---|
+| **M4.1 · Shared GPU backend contract** | Device capability checks, buffer and dispatch interfaces, and an explicit CPU fallback; keep model adapters independent of backend selection. | Same checkpoint, inputs and seeds pass numeric parity. Test that unsupported devices or operations cannot silently select CPU. |
+| **M4.2 · AMD Radeon GPU (Linux first)** | Begin with a GPU listed in AMD's ROCm support matrix. Evaluate HIP/ROCm for compute-intensive ops and benchmark portable CubeCL/WGPU (Vulkan) as an alternative; publish driver, runtime and GPU versions. | Run a real SmolVLA checkpoint from image to action without silent CPU fallback; report warm p50/p99, cold-start compile time, peak memory, and action parity. Expand to more GPUs or operating systems only after hardware validation. |
+| **M4.3 · Apple M-series GPU (native macOS Metal)** | Extend the existing CubeCL/WGPU Metal preprocessing and normalization kernels into a full GPU inference path, including attention and the action head. Start on the M5 Max and validate additional M-series devices before listing them as supported. | Run the same checkpoint and parity suite on hardware; report the actual chip, macOS version, warm p50/p99, cold start and peak unified memory. Document native installation and the support matrix. |
+
+M1.1a verified selected Metal kernels on M5 Max, not end-to-end M-series model inference. AMD GPU acceleration is planned, not shipped. The existing CPU container is not evidence of GPU support on either platform. Publish per-platform measurements before expanding the roadmap to larger VLA/WAMs or backend-specific quantization.
 
 ---
 

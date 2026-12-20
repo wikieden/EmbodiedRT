@@ -145,6 +145,7 @@ Measured on **NVIDIA Jetson Thor** (`aarch64`, CUDA `13.2`, 120W) with **real op
   - **NVIDIA `GR00T 2` Day-1 Support**: Bind official `GR00T 2` checkpoints on release day using the pre-built `Groot2Adapter` and publish Thor real-weight parity & latency benchmarks.
   - **Live Robot Transport & Hardware Demos**: End-to-end `zenoh` SHM + Isaac ROS NITROS zero-copy camera/joint-state integration and real-robot examples (LeRobot SO-100/101, ALOHA, Astribot S1, Unitree G1).
   - **Full Real-Weight Coverage for AR & 14B WAMs**: Add real-weight Thor benchmarks for `OpenVLA-OFT`, `π0-FAST` (speculative AR decoding), and `DreamZero` (14B Wan-DiT).
+- **Planned · AMD Radeon and Apple M-series GPUs:** Validate AMD GPU inference on Linux first (ROCm/HIP, with Vulkan evaluated as an alternative). Extend the existing native macOS Metal kernels to end-to-end M-series inference, starting on M5 Max. See [Phase 4](docs/ROADMAP.md#phase-4--amd-radeon-and-apple-m-series-gpu-inference-planned) for the real-weight parity and hardware acceptance gates. No release date is committed.
 - **`v1.0` · Production Packaging & Continuous Hardware Parity CI**
   - Publish `crates.io` packages and prebuilt `pip install embodiedrt` wheels (`aarch64` Jetson Thor + `x86_64` CUDA + macOS Apple Silicon).
   - Continuous hardware-in-the-loop Jetson Thor + Apple Silicon CI gating every PR on `p99` latency, `SNR ≥ 30 dB`, GRPO/PPO `KL < 1e-3`, and `mJ/inference`.
