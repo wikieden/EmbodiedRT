@@ -234,35 +234,118 @@ mod tests {
 
     #[cfg(feature = "cuda-nvrtc")]
     #[test]
-    fn cuda_cosmos_policy_28layer_wam_dit_graph_bench() {
-        use crate::adapters::cosmos_policy::cuda_wam::{ACTION_DIM, CosmosPolicyDitCuda};
+    fn cuda_cosmos_policy_real_28layer_dit_ode() {
+        let Ok(path) = std::env::var("COSMOS_SAFETENSORS") else {
+            return;
+        };
+        use crate::adapters::cosmos_policy::cuda_real::{CosmosPolicyRealDitCuda, IN_DIM, OUT_DIM, TEXT_DIM};
         use ert_kernels::CudaKernelContext;
         use ert_tensor::CudaRuntime;
 
         let rt = CudaRuntime::new(0).expect("CUDA init failed");
         let kernels = CudaKernelContext::with_context_and_stream(rt.context().clone(), rt.stream().clone())
             .expect("NVRTC init failed");
-        let (horizon, ode_steps) = (16usize, 4usize);
-        let mut dit = CosmosPolicyDitCuda::new_synthetic(&rt, horizon, ode_steps).expect("CosmosPolicyDitCuda init failed");
-        let key = dit.capture_ode_graph(&rt, &kernels).expect("CosmosPolicy CudaGraph capture failed");
-        let init_noise: Vec<f32> = (0..horizon * ACTION_DIM).map(|i| ((i as f32) * 0.01).sin()).collect();
-        let out = dit.replay_ode_graph(&rt, &key, &init_noise).expect("CosmosPolicy replay failed");
-        assert_eq!(out.len(), horizon * ACTION_DIM);
-        assert!(out.iter().all(|v| v.is_finite()));
 
+        let t_load = std::time::Instant::now();
+        let archive = SafetensorsArchive::from_file(&path).expect("load cosmos_policy safetensors failed");
+        let (seq_len, text_len, ode_steps) = (64usize, 32usize, 5usize);
+        let use_fp8 = std::env::var("ERT_USE_FP8").map(|v| v == "1").unwrap_or(false);
+        let prec = if use_fp8 { "FP8-E4M3" } else { "BF16" };
+        let mut dit = CosmosPolicyRealDitCuda::from_safetensors(&archive, &rt, seq_len, text_len, ode_steps, use_fp8)
+            .expect("CosmosPolicyRealDitCuda init failed");
+        let load_s = t_load.elapsed().as_secs_f64();
+
+        let text_host: Vec<half::bf16> = (0..text_len * TEXT_DIM)
+            .map(|i| half::bf16::from_f32(((i as f32) * 0.007).sin() * 0.25))
+            .collect();
+        let d_text = rt.stream().clone_htod(&text_host).unwrap();
+        dit.freeze_text_tokens(&rt, &kernels, &d_text).expect("freeze_text_tokens failed");
+
+        let key = dit.capture_ode_graph(&rt, &kernels).expect("CosmosPolicy CudaGraph capture failed");
+        let init_latent: Vec<f32> = (0..seq_len * IN_DIM).map(|i| ((i as f32) * 0.01).sin() * 0.5).collect();
+        let out = dit.replay_ode_graph(&rt, &key, &init_latent).expect("CosmosPolicy replay failed");
+        assert_eq!(out.len(), seq_len * OUT_DIM);
+        assert!(out.iter().all(|v| v.is_finite()), "CosmosPolicy output has NaN/Inf!");
+
+        if let Ok(dump_path) = std::env::var("COSMOS_DUMP_OUT") {
+            let bytes: Vec<u8> = out.iter().flat_map(|v| v.to_le_bytes()).collect();
+            std::fs::write(&dump_path, &bytes).expect("write COSMOS_DUMP_OUT failed");
+        }
+
+        for _ in 0..5 {
+            let _ = dit.replay_ode_graph(&rt, &key, &init_latent).unwrap();
+        }
         let iters = 30;
         let mut ms = Vec::with_capacity(iters);
         for _ in 0..iters {
             let t0 = std::time::Instant::now();
-            let _ = dit.replay_ode_graph(&rt, &key, &init_noise).unwrap();
+            let _ = dit.replay_ode_graph(&rt, &key, &init_latent).unwrap();
             ms.push(t0.elapsed().as_secs_f64() * 1e3);
         }
         ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
-            "[Cosmos-Policy-Predict2-2B 28L DiT WAM BF16 + CudaGraph (VAE Bypass)] H={horizon}, D={ACTION_DIM}, ode={ode_steps}: p50={:.2} ms, p99={:.2} ms ({:.1} Hz)",
+            "[REAL Cosmos-Policy-LIBERO-Predict2-2B 28L DiT {prec} + CudaGraph] load={:.2}s | S={seq_len}, T={text_len}, ode={ode_steps}: p50={:.2} ms, p99={:.2} ms ({:.1} Hz), sample0={:.5}",
+            load_s,
             ms[iters / 2],
             ms[(iters * 99) / 100],
-            1000.0 / ms[iters / 2]
+            1000.0 / ms[iters / 2],
+            out[0]
+        );
+    }
+
+    #[cfg(feature = "cuda-nvrtc")]
+    #[test]
+    fn cuda_motubrain2_nano_real_26layer_action_ode() {
+        let Ok(path) = std::env::var("MOTUS2_NANO_SAFETENSORS") else {
+            return;
+        };
+        use crate::adapters::motus2::cuda_real::{IN_DIM, Motubrain2NanoRealCuda, OUT_DIM};
+        use ert_kernels::CudaKernelContext;
+        use ert_tensor::CudaRuntime;
+
+        let rt = CudaRuntime::new(0).expect("CUDA init failed");
+        let kernels = CudaKernelContext::with_context_and_stream(rt.context().clone(), rt.stream().clone())
+            .expect("NVRTC init failed");
+
+        let t_load = std::time::Instant::now();
+        let archive = SafetensorsArchive::from_file(&path).expect("load Motubrain2.0-Nano safetensors failed");
+        let horizon = 32usize;
+        let ode_steps: usize = std::env::var("MOTUS2_ODE_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(5);
+        let use_fp8 = std::env::var("ERT_USE_FP8").map(|v| v == "1").unwrap_or(false);
+        let prec = if use_fp8 { "FP8-Mixed" } else { "BF16" };
+        let mut expert = Motubrain2NanoRealCuda::from_safetensors(&archive, &rt, horizon, ode_steps, use_fp8)
+            .expect("Motubrain2NanoRealCuda init failed");
+        let load_s = t_load.elapsed().as_secs_f64();
+
+        let key = expert.capture_ode_graph(&rt, &kernels).expect("Motubrain2-Nano CudaGraph capture failed");
+        let init_in: Vec<f32> = (0..horizon * IN_DIM).map(|i| ((i as f32) * 0.01).sin() * 0.5).collect();
+        let out = expert.replay_ode_graph(&rt, &key, &init_in).expect("Motubrain2-Nano replay failed");
+        assert_eq!(out.len(), horizon * OUT_DIM);
+        assert!(out.iter().all(|v| v.is_finite()), "Motubrain2-Nano output has NaN/Inf!");
+
+        if let Ok(dump_path) = std::env::var("MOTUS2_DUMP_OUT") {
+            let bytes: Vec<u8> = out.iter().flat_map(|v| v.to_le_bytes()).collect();
+            std::fs::write(&dump_path, &bytes).expect("write MOTUS2_DUMP_OUT failed");
+        }
+
+        for _ in 0..5 {
+            let _ = expert.replay_ode_graph(&rt, &key, &init_in).unwrap();
+        }
+        let iters = 30;
+        let mut ms = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = std::time::Instant::now();
+            let _ = expert.replay_ode_graph(&rt, &key, &init_in).unwrap();
+            ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "[REAL Motubrain2.0-Nano 26L Action-Expert {prec} + CudaGraph] load={:.2}s | H={horizon}, D=55, ode={ode_steps}: p50={:.2} ms, p99={:.2} ms ({:.1} Hz), sample0={:.5}",
+            load_s,
+            ms[iters / 2],
+            ms[(iters * 99) / 100],
+            1000.0 / ms[iters / 2],
+            out[0]
         );
     }
 

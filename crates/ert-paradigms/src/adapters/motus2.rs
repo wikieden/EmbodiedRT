@@ -206,3 +206,276 @@ impl Motus2WamRunner {
         })
     }
 }
+
+#[cfg(feature = "cuda-nvrtc")]
+pub mod cuda_real {
+    //! Real-weight Blackwell `BF16` / `FP8-Mixed` `CudaGraph` executor for
+    //! `GensPI/Motubrain2.0-Nano-Base` (Motus 2.0 Nano, 8.33B, 26-layer 3-stream MoT).
+    //!
+    //! Executes the Policy P0 Action Expert (`streams.2`: 26 layers, `width=2560`, `20` heads × `128`,
+    //! `ffn=6912` ReGLU, `action_in=110 -> action_out=55` Astribot S1 bimanual), bypassing `video_output`
+    //! and following the official `manifest.json` quantization policy (`qkv` + `up` in FP8, `projection` + `down` in BF16).
+
+    use crate::weights::{LinearWeight, SafetensorsArchive};
+    use cudarc::driver::CudaSlice;
+    use ert_kernels::CudaKernelContext;
+    use ert_tensor::{CudaGraphPool, CudaRuntime, GraphBucketKey, TensorError};
+
+    pub const LAYERS: usize = 26;
+    pub const HIDDEN: usize = 2560;
+    pub const NUM_HEADS: usize = 20;
+    pub const HEAD_DIM: usize = 128;
+    pub const FFN: usize = 6912;
+    pub const IN_DIM: usize = 110;  // 55 noisy action + 55 state/mask
+    pub const OUT_DIM: usize = 55;  // Astribot S1 bimanual 55-DoF
+
+    struct MotActionLayer {
+        qkv_w: LinearWeight,              // [7680, 2560]
+        proj_w: CudaSlice<half::bf16>,    // [2560, 2560] (BF16 per manifest.json)
+        up_w: LinearWeight,               // [13824, 2560]
+        down_w: CudaSlice<half::bf16>,    // [2560, 6912] (BF16 per manifest.json)
+    }
+
+    pub struct Motubrain2NanoRealCuda {
+        horizon: usize,
+        ode_steps: usize,
+        in_w: CudaSlice<half::bf16>,
+        in_b: CudaSlice<half::bf16>,
+        out_w: CudaSlice<half::bf16>,
+        out_b: CudaSlice<half::bf16>,
+        layers: Vec<MotActionLayer>,
+        // Scratch workspace (zero runtime allocations)
+        in_f32: CudaSlice<f32>,
+        in_bf16: CudaSlice<half::bf16>,
+        h: CudaSlice<f32>,
+        h_norm: CudaSlice<half::bf16>,
+        qkv: CudaSlice<half::bf16>,
+        q_hsd: CudaSlice<half::bf16>,
+        k_hsd: CudaSlice<half::bf16>,
+        v_hsd: CudaSlice<half::bf16>,
+        scores: CudaSlice<half::bf16>,
+        probs: CudaSlice<half::bf16>,
+        attn_hsd: CudaSlice<half::bf16>,
+        attn_shd: CudaSlice<half::bf16>,
+        proj_out: CudaSlice<half::bf16>,
+        mlp_up: CudaSlice<half::bf16>,
+        mlp_act: CudaSlice<half::bf16>,
+        mlp_out: CudaSlice<half::bf16>,
+        vel_bf16: CudaSlice<half::bf16>,
+        vel_f32: CudaSlice<f32>,
+        out_state: CudaSlice<f32>,
+        fp8_scratch: CudaSlice<u8>,
+        fp8_scale_norm: CudaSlice<f32>,
+        fp8_inv_scale_norm: f32,
+        graph_pool: CudaGraphPool,
+    }
+
+    impl Motubrain2NanoRealCuda {
+        pub fn from_safetensors(
+            archive: &SafetensorsArchive,
+            rt: &CudaRuntime,
+            horizon: usize,
+            ode_steps: usize,
+            use_fp8: bool,
+        ) -> Result<Self, String> {
+            let s = rt.stream();
+            let up_bf16 = |name: &str| -> Result<CudaSlice<half::bf16>, String> {
+                archive.upload_bf16(name, rt).map(|(_, d)| d).map_err(|e| format!("{e}"))
+            };
+            let up_lin = |name: &str| -> Result<LinearWeight, String> {
+                if use_fp8 {
+                    archive
+                        .upload_concat_fp8_e4m3(&[name], rt)
+                        .map(LinearWeight::Fp8)
+                        .map_err(|e| format!("{e}"))
+                } else {
+                    archive
+                        .upload_bf16(name, rt)
+                        .map(|(_, d)| LinearWeight::Bf16(d))
+                        .map_err(|e| format!("{e}"))
+                }
+            };
+
+            let in_w = up_bf16("action_input.0.weight")?;
+            let in_b = up_bf16("action_input.0.bias")?;
+            let out_w = up_bf16("action_output.output.weight")?;
+            let out_b = up_bf16("action_output.output.bias")?;
+
+            let mut layers = Vec::with_capacity(LAYERS);
+            for l in 0..LAYERS {
+                // streams.0 = Video, streams.1 = Action Expert (all 26 blocks), streams.2 = Text.
+                // Follow official GensPI/Motubrain2.0-Nano-Base manifest.json: only `streams.1.up`
+                // ([13824, 2560], largest GEMM) is quantized to FP8 while `qkv`/`projection`/`down` stay BF16.
+                let p = format!("blocks.{l}.streams.1");
+                layers.push(MotActionLayer {
+                    qkv_w: LinearWeight::Bf16(up_bf16(&format!("{p}.qkv.weight"))?),
+                    proj_w: up_bf16(&format!("{p}.projection.weight"))?,
+                    up_w: up_lin(&format!("{p}.up.weight"))?,
+                    down_w: up_bf16(&format!("{p}.down.weight"))?,
+                });
+            }
+
+            let alloc_f32 = |n: usize| s.alloc_zeros::<f32>(n).map_err(|e| format!("alloc f32: {e}"));
+            let alloc_bf16 = |n: usize| s.alloc_zeros::<half::bf16>(n).map_err(|e| format!("alloc bf16: {e}"));
+            let sc_norm = 12.0_f32 / 448.0;
+
+            Ok(Self {
+                horizon,
+                ode_steps,
+                in_w,
+                in_b,
+                out_w,
+                out_b,
+                layers,
+                in_f32: alloc_f32(horizon * IN_DIM)?,
+                in_bf16: alloc_bf16(horizon * IN_DIM)?,
+                h: alloc_f32(horizon * HIDDEN)?,
+                h_norm: alloc_bf16(horizon * HIDDEN)?,
+                qkv: alloc_bf16(horizon * 3 * HIDDEN)?,
+                q_hsd: alloc_bf16(NUM_HEADS * horizon * HEAD_DIM)?,
+                k_hsd: alloc_bf16(NUM_HEADS * horizon * HEAD_DIM)?,
+                v_hsd: alloc_bf16(NUM_HEADS * horizon * HEAD_DIM)?,
+                scores: alloc_bf16(NUM_HEADS * horizon * horizon)?,
+                probs: alloc_bf16(NUM_HEADS * horizon * horizon)?,
+                attn_hsd: alloc_bf16(NUM_HEADS * horizon * HEAD_DIM)?,
+                attn_shd: alloc_bf16(horizon * HIDDEN)?,
+                proj_out: alloc_bf16(horizon * HIDDEN)?,
+                mlp_up: alloc_bf16(horizon * 2 * FFN)?,
+                mlp_act: alloc_bf16(horizon * FFN)?,
+                mlp_out: alloc_bf16(horizon * HIDDEN)?,
+                vel_bf16: alloc_bf16(horizon * OUT_DIM)?,
+                vel_f32: alloc_f32(horizon * OUT_DIM)?,
+                out_state: alloc_f32(horizon * OUT_DIM)?,
+                fp8_scratch: s.alloc_zeros::<u8>(horizon * HIDDEN).map_err(|e| format!("alloc fp8: {e}"))?,
+                fp8_scale_norm: s.clone_htod(&[sc_norm]).map_err(|e| format!("htod sc_norm: {e}"))?,
+                fp8_inv_scale_norm: 1.0 / sc_norm,
+                graph_pool: CudaGraphPool::default(),
+            })
+        }
+
+        fn run_ode_step(
+            &mut self,
+            rt: &CudaRuntime,
+            kernels: &CudaKernelContext,
+            dt: f32,
+        ) -> Result<(), TensorError> {
+            let h = self.horizon;
+            let scale = 1.0_f32 / (HEAD_DIM as f32).sqrt();
+            let map_k = TensorError::CudaDriver;
+
+            kernels.f32_to_bf16_cuda(&self.in_f32, &mut self.in_bf16, h * IN_DIM).map_err(map_k)?;
+            rt.linear_bf16(&self.in_bf16, &self.in_w, Some(&self.in_b), &mut self.h_norm, h, IN_DIM, HIDDEN)?;
+            kernels.bf16_to_f32_cuda(&self.h_norm, &mut self.h, h * HIDDEN).map_err(map_k)?;
+
+            for l in 0..LAYERS {
+                let lw = &self.layers[l];
+                match &lw.qkv_w {
+                    LinearWeight::Fp8(w) => {
+                        kernels
+                            .layernorm_no_affine_f32_to_fp8_cuda(&self.h, &mut self.fp8_scratch, h, HIDDEN, 1e-6, self.fp8_inv_scale_norm)
+                            .map_err(map_k)?;
+                        rt.linear_fp8_e4m3(&self.fp8_scratch, &self.fp8_scale_norm, &w.data, &w.scale, None, &mut self.qkv, h, HIDDEN, 3 * HIDDEN)?;
+                    }
+                    LinearWeight::Bf16(w) => {
+                        kernels.layernorm_no_affine_f32_to_bf16_cuda(&self.h, &mut self.h_norm, h, HIDDEN, 1e-6).map_err(map_k)?;
+                        rt.linear_bf16(&self.h_norm, w, None, &mut self.qkv, h, HIDDEN, 3 * HIDDEN)?;
+                    }
+                }
+                kernels
+                    .qkv_split_transpose_bf16_cuda(&self.qkv, &mut self.q_hsd, &mut self.k_hsd, &mut self.v_hsd, h, NUM_HEADS, HEAD_DIM)
+                    .map_err(map_k)?;
+                rt.bmm_bf16(
+                    &self.q_hsd,
+                    &self.k_hsd,
+                    &mut self.scores,
+                    NUM_HEADS,
+                    h,
+                    HEAD_DIM,
+                    h,
+                    true,
+                    (h * HEAD_DIM) as i64,
+                    (h * HEAD_DIM) as i64,
+                    (h * h) as i64,
+                )?;
+                kernels.softmax_causal_scaled_bf16_cuda(&self.scores, &mut self.probs, NUM_HEADS, h, h, scale, false).map_err(map_k)?;
+                rt.bmm_bf16(
+                    &self.probs,
+                    &self.v_hsd,
+                    &mut self.attn_hsd,
+                    NUM_HEADS,
+                    h,
+                    h,
+                    HEAD_DIM,
+                    false,
+                    (h * h) as i64,
+                    (h * HEAD_DIM) as i64,
+                    (h * HEAD_DIM) as i64,
+                )?;
+                kernels.transpose_hsd_to_shd_bf16_cuda(&self.attn_hsd, &mut self.attn_shd, h, NUM_HEADS, HEAD_DIM).map_err(map_k)?;
+                rt.linear_bf16(&self.attn_shd, &lw.proj_w, None, &mut self.proj_out, h, HIDDEN, HIDDEN)?;
+
+                match &lw.up_w {
+                    LinearWeight::Fp8(w) => {
+                        kernels
+                            .add_layernorm_no_affine_f32_to_fp8_cuda(&mut self.h, &self.proj_out, &mut self.fp8_scratch, h, HIDDEN, 1e-6, self.fp8_inv_scale_norm)
+                            .map_err(map_k)?;
+                        rt.linear_fp8_e4m3(&self.fp8_scratch, &self.fp8_scale_norm, &w.data, &w.scale, None, &mut self.mlp_up, h, HIDDEN, 2 * FFN)?;
+                    }
+                    LinearWeight::Bf16(w) => {
+                        kernels
+                            .add_layernorm_no_affine_f32_to_bf16_cuda(&mut self.h, &self.proj_out, &mut self.h_norm, h, HIDDEN, 1e-6)
+                            .map_err(map_k)?;
+                        rt.linear_bf16(&self.h_norm, w, None, &mut self.mlp_up, h, HIDDEN, 2 * FFN)?;
+                    }
+                }
+                kernels.reglu_packed_bf16_fp32acc_cuda(&self.mlp_up, &mut self.mlp_act, h, FFN).map_err(map_k)?;
+                rt.linear_bf16(&self.mlp_act, &lw.down_w, None, &mut self.mlp_out, h, FFN, HIDDEN)?;
+                kernels.add_bf16_to_f32_inplace_cuda(&mut self.h, &self.mlp_out, h * HIDDEN).map_err(map_k)?;
+            }
+
+            kernels.layernorm_no_affine_f32_to_bf16_cuda(&self.h, &mut self.h_norm, h, HIDDEN, 1e-6).map_err(map_k)?;
+            rt.linear_bf16(&self.h_norm, &self.out_w, Some(&self.out_b), &mut self.vel_bf16, h, HIDDEN, OUT_DIM)?;
+            kernels.bf16_to_f32_cuda(&self.vel_bf16, &mut self.vel_f32, h * OUT_DIM).map_err(map_k)?;
+            kernels.add_inplace_fp32_cuda(&mut self.out_state, &self.vel_f32, dt, h * OUT_DIM).map_err(map_k)?;
+            Ok(())
+        }
+
+        pub fn capture_ode_graph(&mut self, rt: &CudaRuntime, kernels: &CudaKernelContext) -> Result<GraphBucketKey, String> {
+            let key = GraphBucketKey {
+                prefix_bucket: 0,
+                action_horizon: self.horizon,
+                ode_steps: self.ode_steps,
+            };
+            let dt = -1.0 / (self.ode_steps.max(1) as f32);
+            for _ in 0..self.ode_steps {
+                self.run_ode_step(rt, kernels, dt).map_err(|e| e.to_string())?;
+            }
+            rt.synchronize().map_err(|e| e.to_string())?;
+
+            let mut pool = std::mem::take(&mut self.graph_pool);
+            let res = pool.capture(key, rt.stream(), |_s| {
+                for _ in 0..self.ode_steps {
+                    self.run_ode_step(rt, kernels, dt)?;
+                }
+                Ok(())
+            });
+            self.graph_pool = pool;
+            res.map_err(|e| e.to_string())?;
+            Ok(key)
+        }
+
+        pub fn replay_ode_graph(
+            &mut self,
+            rt: &CudaRuntime,
+            key: &GraphBucketKey,
+            init_in: &[f32],
+        ) -> Result<Vec<f32>, String> {
+            let zeros_out = vec![0.0_f32; self.horizon * OUT_DIM];
+            rt.stream().memcpy_htod(init_in, &mut self.in_f32).map_err(|e| e.to_string())?;
+            rt.stream().memcpy_htod(&zeros_out, &mut self.out_state).map_err(|e| e.to_string())?;
+            self.graph_pool.launch(key).map_err(|e| e.to_string())?;
+            rt.synchronize().map_err(|e| e.to_string())?;
+            rt.stream().clone_dtoh(&self.out_state).map_err(|e| e.to_string())
+        }
+    }
+}

@@ -1026,6 +1026,25 @@ extern "C" __global__ void swiglu_packed_bf16_fp32acc_kernel(
     }
 }
 
+// Fused packed ReGLU (`ReLU(gate) * up`) on `[rows, 2 * ffn]` BF16 -> `[rows, ffn]` BF16 (for Motubrain 2.0 Nano).
+extern "C" __global__ void reglu_packed_bf16_fp32acc_kernel(
+    const unsigned short* __restrict__ gate_up,
+    unsigned short* __restrict__ out,
+    int rows,
+    int ffn
+) {
+    int total = rows * ffn;
+    int stride = gridDim.x * blockDim.x;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        int r = idx / ffn;
+        int c = idx % ffn;
+        int base = r * (2 * ffn);
+        float g = bf16_to_f32_val(gate_up[base + c]);
+        float u = bf16_to_f32_val(gate_up[base + ffn + c]);
+        out[idx] = f32_to_bf16_rn((g > 0.0f ? g : 0.0f) * u);
+    }
+}
+
 // Fused packed GeGLU on `[rows, 2 * ffn]` BF16 -> `[rows, ffn]` BF16 (from 1 fused Gate+Up GEMM).
 extern "C" __global__ void geglu_packed_bf16_fp32acc_kernel(
     const unsigned short* __restrict__ gate_up,
@@ -2205,6 +2224,7 @@ pub struct CudaKernelContext {
     fn_transpose_write_bf16_cols: CudaFunction,
     fn_softmax_scaled_bf16: CudaFunction,
     fn_swiglu_packed_bf16: CudaFunction,
+    fn_reglu_packed_bf16: CudaFunction,
     fn_geglu_packed_bf16: CudaFunction,
     fn_rope_bf16_strided: CudaFunction,
     fn_qkv_split_rope_mqa_bf16: CudaFunction,
@@ -2286,6 +2306,7 @@ impl CudaKernelContext {
         let fn_transpose_write_bf16_cols = load("transpose_write_bf16_cols_kernel")?;
         let fn_softmax_scaled_bf16 = load("softmax_scaled_bf16_fp32acc_kernel")?;
         let fn_swiglu_packed_bf16 = load("swiglu_packed_bf16_fp32acc_kernel")?;
+        let fn_reglu_packed_bf16 = load("reglu_packed_bf16_fp32acc_kernel")?;
         let fn_geglu_packed_bf16 = load("geglu_packed_bf16_fp32acc_kernel")?;
         let fn_rope_bf16_strided = load("rope_bf16_strided_inplace_kernel")?;
         let fn_qkv_split_rope_mqa_bf16 = load("qkv_split_rope_mqa_bf16_kernel")?;
@@ -2356,6 +2377,7 @@ impl CudaKernelContext {
             fn_transpose_write_bf16_cols,
             fn_softmax_scaled_bf16,
             fn_swiglu_packed_bf16,
+            fn_reglu_packed_bf16,
             fn_geglu_packed_bf16,
             fn_rope_bf16_strided,
             fn_qkv_split_rope_mqa_bf16,
@@ -3152,6 +3174,24 @@ impl CudaKernelContext {
         let mut b = self.stream.launch_builder(&self.fn_swiglu_packed_bf16);
         b.arg(gate_up).arg(out).arg(&r_i).arg(&f_i);
         unsafe { b.launch(launch_cfg) }.map_err(|e| format!("launch swiglu_packed_bf16 failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Fused packed ReGLU (`ReLU(gate) * up`) on `[rows, 2 * ffn]` BF16 -> `[rows, ffn]` BF16.
+    pub fn reglu_packed_bf16_fp32acc_cuda(
+        &self,
+        gate_up: &CudaSlice<half::bf16>,
+        out: &mut CudaSlice<half::bf16>,
+        rows: usize,
+        ffn: usize,
+    ) -> Result<(), String> {
+        let total = (rows * ffn) as u32;
+        let grid = total.div_ceil(256).clamp(1, 65535);
+        let (r_i, f_i) = (rows as i32, ffn as i32);
+        let launch_cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_reglu_packed_bf16);
+        b.arg(gate_up).arg(out).arg(&r_i).arg(&f_i);
+        unsafe { b.launch(launch_cfg) }.map_err(|e| format!("launch reglu_packed_bf16 failed: {e}"))?;
         Ok(())
     }
 
