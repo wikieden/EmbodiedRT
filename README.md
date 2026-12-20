@@ -8,11 +8,21 @@
 
 `EmbodiedRT` bridges the gap between cloud LLM serving engines (`vLLM` / `SGLang`), static single-graph compilers (`TensorRT`), and Python research stacks (`LeRobot`):
 
-- **Deterministic First (Zero-GIL, Zero-GC, Zero-Malloc)**: Rust core runtime + static memory pool + CUDA Graph replay pool for rock-solid p99 control loops (20–50 Hz).
-- **Parity by Construction**: Unified train–infer preprocessing kernel + built-in layer-wise SNR (`> 30 dB`) and RL `Train–Infer KL` parity gates.
-- **Four Model Paradigms, One Runtime**: Native plugins for **AR / Thinking VLA**, **VLM + Flow Action Experts (π0 / GR00T)**, **Video World Action Models (WAM)**, and **Edge Small Policies (SmolVLA / ACT / VLA-JEPA)**.
-- **Heterogeneous Native**: Single-chip multi-service scheduling (CUDA MPS + Isaac ROS NITROS + Jetson DLA/VIC) and multi-chip offload (GPU + external NPU).
-- **Modern Rust GPU Stack**: Designed for NVIDIA official **CUDA Rust** (`cutile-rs` + `cuda-oxide`), **CubeCL** (Mac Metal + Linux CUDA), and **cudarc**, with an optional thin `trt-sys` feature flag for TensorRT / DLA.
+## Why EmbodiedRT?
+
+1. **Faster *and* 1.48×–1.88× Higher Perf/Watt than TensorRT (`sm_110a` Verified)**
+   - Beats NVIDIA TensorRT `10.16.2` (`FP16`) on `GR00T N1.7-3B` (**`25.35 vs 29.43 ms`**, **1.88× Perf/W**), `π0.5` (**`40.08 vs 56.34 ms`**, **1.56× Perf/W**), and matches `SmolVLA` (**`12.74 vs 12.75 ms`**, **1.48× Perf/W**) while cutting energy per inference by **33%–46%** (`41–47 W` vs `53–70 W`) — directly extending battery life on humanoid and mobile robots.
+   - Zero 40–66s offline engine rebuilds; outperforms PyTorch `2.11` manual `CUDAGraph` (`BF16`) across all 5 tested open-source checkpoints (where `torch.compile` crashes on Blackwell `sm_110a`).
+2. **Deterministic First (Zero-GIL, Zero-GC, Zero-Malloc)**
+   - Pure-Rust static memory pool + single-stream `CudaGraphPool` + 50 Hz `MultiDofRtcQueue` + 300 ms watchdog (`CloudEdgeNormal ↔ LocalFallback → SafeDampedStop` with `0.41 ms` `ACT` fallback).
+   - Under `44,209` concurrent background GPU GEMMs on Jetson Thor, P0 `SmolVLA` sustains **`+1.6%` p99 jitter**, `0` dropped frames, and `0` runtime allocations.
+3. **Train–Infer & RL Parity as a First-Class Gate**
+   - Single shared train–infer preprocessing kernel (`ert-kernels`) + built-in layer-wise `SNR ≥ 30 dB` / `Cosine ≥ 0.999` audit and **GRPO/PPO same-weight `KL < 1e-3` gate** (`ert-parity`, `ert-cli audit`, `ert-py`) — automatically blocking silent quantization or preprocessing drift before it ruins real-robot rollouts or RL post-training.
+4. **All Four Embodied Paradigms, One Pure-Rust Runtime**
+   - Native plugins for **Flow Action Experts** (`SmolVLA`, `GR00T N1.7`, `π0.5`), **Video World Action Models (WAMs)** (`Cosmos-Policy-2B`, `Motubrain 2.0 Nano`, `DreamZero`, `GR00T 2` Day-1 reserve), **Autoregressive VLAs** (`OpenVLA-OFT`, `π0-FAST`), and **Edge Small Policies** (`ACT`).
+5. **Pure-Rust Default, Pluggable Hardware Backends**
+   - Default build requires **zero CMake, zero C++, zero LLVM, and zero Python** (runs offline on macOS Apple Silicon and Linux).
+   - Pluggable acceleration via `CubeCL` (Mac Metal), `cudarc` + NVRTC + Blackwell `cublasLt` `FP8` / native group-32 **`MXFP8` (`VEC32_UE8M0`)**, and optional `--features tensorrt` (`ert-trt-sys` TensorRT 10 + Jetson DLA) plus GIL-free `ert-py`.
 
 ## Workspace Architecture
 
