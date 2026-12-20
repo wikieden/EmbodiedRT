@@ -70,6 +70,21 @@ docker run --rm ghcr.io/wikieden/embodiedrt:0.1.0 demo
 docker run --rm ghcr.io/wikieden/embodiedrt:0.1.0 audit
 ```
 
+### Docker on Jetson Thor (ARM64, CUDA 13.2)
+
+On Jetson Thor (Linux ARM64), use a CUDA 13.2-compatible JetPack/driver and configure Docker with the NVIDIA Container Runtime. Use `0.1.0-thor-cuda13.2` for Thor. The `0.1.0` tag above is CPU-only (amd64/arm64), and `0.1.0-cuda13.2` is x86-64 only.
+
+```bash
+img=ghcr.io/wikieden/embodiedrt:0.1.0-thor-cuda13.2
+docker pull "$img"
+docker run --rm --network none --runtime=nvidia \
+  -e NVIDIA_VISIBLE_DEVICES=all -e NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+  --entrypoint /usr/local/libexec/embodiedrt-cuda-smoke "$img" \
+  cuda_arena_alignment_and_graph_capture_replay --nocapture
+```
+
+Expect `1 passed`. This checks CUDA Graph replay and cuBLASLt without commanding a robot. The default `demo` is CPU-only and does not verify GPU access. Model weights are not bundled.
+
 ## Jetson Thor (`sm_110a`, CUDA 13.2) Real-Weight Benchmarks
 
 Measured on **NVIDIA Jetson Thor** (`aarch64`, CUDA `13.2`, 120W) with **real open-source checkpoints** and live hardware power telemetry (`tegrastats` + `nvidia-smi`). Every engine's numerical precision is explicitly labeled:

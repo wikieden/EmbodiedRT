@@ -75,6 +75,21 @@ docker run --rm ghcr.io/wikieden/embodiedrt:0.1.0 demo
 docker run --rm ghcr.io/wikieden/embodiedrt:0.1.0 audit
 ```
 
+### Jetson Thor 容器（ARM64，CUDA 13.2）
+
+在 Jetson Thor（Linux ARM64）上，使用兼容 CUDA 13.2 的 JetPack / 驱动，并在 Docker 中配置 NVIDIA 容器运行时。Thor 专用标签是 `0.1.0-thor-cuda13.2`。上面的 `0.1.0` 仅用于 CPU（amd64/arm64），`0.1.0-cuda13.2` 仅支持 x86-64。
+
+```bash
+img=ghcr.io/wikieden/embodiedrt:0.1.0-thor-cuda13.2
+docker pull "$img"
+docker run --rm --network none --runtime=nvidia \
+  -e NVIDIA_VISIBLE_DEVICES=all -e NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+  --entrypoint /usr/local/libexec/embodiedrt-cuda-smoke "$img" \
+  cuda_arena_alignment_and_graph_capture_replay --nocapture
+```
+
+预期输出 `1 passed`。测试覆盖 CUDA Graph 回放和 cuBLASLt，不会向机器人下发动作。默认 `demo` 只跑 CPU，不能验证 GPU。镜像不内含模型权重。
+
 ---
 
 ## Jetson Thor（`sm_110a`, CUDA 13.2）真实开源权重实测总表
