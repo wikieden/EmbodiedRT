@@ -56,14 +56,19 @@ EmbodiedRT/
 
 ---
 
-## 快速开始（Mac / Linux 离线即跑）
+## 快速开始（Mac / Linux 离线即跑，或直接拉取 Docker 镜像）
 
 ```bash
+# 纯 Rust 原生运行（零 CMake / C++ / CUDA）
 cargo test --workspace
 cargo run -p ert-cli -- demo
 cargo run -p ert-cli -- audit
 cargo run -p ert-cli -- plan
 cargo run -p ert-cli -- soak 200
+
+# 或直接从 GHCR 拉取预构建多架构镜像（amd64 & arm64）
+docker run --rm ghcr.io/wikieden/embodiedrt:0.1.0 demo
+docker run --rm ghcr.io/wikieden/embodiedrt:0.1.0 audit
 ```
 
 ---

@@ -51,14 +51,19 @@ EmbodiedRT/
 - **Phase 0 → Phase 3 Roadmap**: [docs/ROADMAP.md](docs/ROADMAP.md)
 - **Core RFC**: [rfcs/0001-core-architecture.md](rfcs/0001-core-architecture.md)
 
-## Quickstart (Runs Offline on Mac / Linux)
+## Quickstart (Runs Offline on Mac / Linux or via Docker)
 
 ```bash
+# Pure-Rust native (zero CMake / C++ / CUDA)
 cargo test --workspace
 cargo run -p ert-cli -- demo
 cargo run -p ert-cli -- audit
 cargo run -p ert-cli -- plan
 cargo run -p ert-cli -- soak 200
+
+# Or pull the prebuilt multi-arch container from GHCR (amd64 & arm64)
+docker run --rm ghcr.io/wikieden/embodiedrt:0.1.0 demo
+docker run --rm ghcr.io/wikieden/embodiedrt:0.1.0 audit
 ```
 
 ## Jetson Thor (`sm_110a`, CUDA 13.2) Real-Weight Benchmarks
