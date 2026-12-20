@@ -57,7 +57,22 @@ Idle baseline on `thor57`: `RAM ≈ 14.5 GB / 125.7 GB`, `VDD_GPU ≈ 2.0 W`, `V
 
 ---
 
-## 4. Real-Time Co-Location, Edge Fallback & RL Parity Gates (`thor57`)
+## 4. EmbodiedRT Async RTC vs. Hugging Face LeRobot Async Inference (`thor57`)
+
+Hugging Face **LeRobot Async Inference** (`PolicyServer ↔ RobotClient`) decouples observation capture from policy inference via a Python gRPC/pickle client-server loop backed by **PyTorch `BF16` Eager**. Below is a side-by-side comparison measured on `thor57` (same-host `480×640×3` RGB → `224×224`, `SmolVLA 16L` & `π0.5 18L`):
+
+| Dimension | **EmbodiedRT Pure-Rust Async RTC** | **LeRobot Async (`PolicyServer ↔ RobotClient`)** | Delta / Impact |
+|---|---|---|---|
+| **Same-Host Transport + RGB Preproc** (`480×640→224×224`) | **`0.05 ms`** (`p99 0.06 ms`, zero-copy `ShmCameraRing` + NVRTC GPU preproc) | `2.01 ms` (`p99 2.90 ms`, localhost TCP/pickle + PyTorch CPU resize/H2D) | **38× faster**, zero serialization copies |
+| **`SmolVLA 16L` Async Step RTT** | **`12.79 ms`** (`FP8-Mixed`) / **`18.53 ms`** (`BF16`) | `~42.0 ms` (`BF16` PyTorch Eager + 2.01 ms RPC/preproc) | **3.28× faster** (`FP8-Mixed`) / **2.27× faster** (`BF16`) |
+| **`π0.5 18L` Async Step RTT** | **`40.13 ms`** (`BF16`, SNR `37.54 dB`) | `~63.5 ms` (`BF16` PyTorch Eager + 2.01 ms RPC/preproc) | **1.58× faster** (same `BF16` precision) |
+| **Control-Loop Runtime** | Pure Rust, zero GIL, zero GC, zero runtime malloc (`+1.6%` p99 jitter under P2 GPU load) | Python `threading.Thread` + `Queue` (subject to Python GIL/GC stalls; `π0.5` GPU util `3.3%`) | Deterministic 50 Hz hard real-time |
+| **Failover & Horizon Safety** | Formal `H >= d + R + M` check + `300 ms` watchdog (`LocalFallback` `0.41 ms ACT` → `SafeDampedStop`) | Queue-length threshold (`chunk_size_threshold`), no local fallback policy or damped-stop FSM | Safe degradation on stall/disconnect |
+| **Train–Infer & RL Parity Gate** | Shared GPU preproc kernel + `SNR ≥ 30 dB` + GRPO/PPO `KL < 1e-3` gate | None built-in | Blocks silent quantization/preproc drift |
+
+---
+
+## 5. Real-Time Co-Location, Edge Fallback & RL Parity Gates (`thor57`)
 
 - **Co-Located 50 Hz Soak (M3.2)**: 150 P0 `SmolVLA FP8-Mixed` ticks running concurrently with 44,209 P2 background GPU GEMMs on a second CUDA stream:
   - Isolated P0 `p99 = 14.34 ms` → Co-located P0 `p50 = 12.81 ms`, `p99 = 14.57 ms` (**`+1.6%` p99 jitter**, `< 10%` SLO).

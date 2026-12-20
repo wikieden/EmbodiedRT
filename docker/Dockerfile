@@ -3,7 +3,7 @@
 FROM rust:1-bookworm AS builder
 
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml ./
 COPY configs ./configs
 COPY crates ./crates
 

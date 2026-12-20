@@ -96,6 +96,7 @@ Measured on **NVIDIA Jetson Thor** (`aarch64`, CUDA `13.2`, 120W) with **real op
 
 > \* Multi-stream `.safetensors` checkpoints (`GR00T N1.7` 6.5 GB dual-shard, `Motubrain 2.0 Nano` 16.68 GB 3-stream) currently retain host buffers in unified RAM until archive drop; streaming per-tensor upload (planned for `v0.2`) cuts steady-state RAM Δ by 3–5×.
 > - **`torch.compile`** crashes on Jetson Thor Blackwell `sm_110a` across all 5 models (`ptxas-blackwell` / `InductorError`).
+> - **vs. LeRobot Async (`PolicyServer ↔ RobotClient`)**: On `thor57`, EmbodiedRT's zero-copy `ShmCameraRing` + GPU preproc (`0.05 ms`) + `CudaGraph` cuts `SmolVLA 16L` async RTT from `~42.0 ms` (localhost RPC/pickle `2.01 ms` + PyTorch `BF16` Eager `40.0 ms`) to **`12.79 ms` (`FP8-Mixed`, 3.28×)** / **`18.53 ms` (`BF16`, 2.27×)**, and `π0.5 18L` from `~63.5 ms` to **`40.13 ms` (`BF16`, 1.58×)** — with zero Python GIL/GC jitter and a `300 ms` watchdog + `0.41 ms` `ACT` local fallback.
 > - **Co-located 50 Hz Soak**: P0 `SmolVLA` running alongside `44,209` concurrent P2 GPU GEMMs sustains **`+1.6%` p99 jitter** (`14.34 → 14.57 ms`), `0` dropped frames, `0` runtime allocations; `ACT` edge fallback runs in **`0.41 ms` (`2440 Hz`)**.
 > - Full CPU/GPU/Unified-RAM/power telemetry, GRPO/PPO RL gate results, bottleneck analysis, and reproduction scripts are in [benchmarks/README.md](benchmarks/README.md).
 
