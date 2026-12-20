@@ -61,6 +61,21 @@ Measured on **NVIDIA Jetson Thor** (`aarch64`, CUDA `13.2`, 120W) with **real op
 | **Cosmos-Policy 28L DiT** (`Cosmos-Policy-LIBERO-Predict2-2B`, `ode=5`) | **`54.47 ms`** (`FP8-Mixed`, SNR `30.00 dB`, `18.4 Hz`) | **`79.78 ms`** (SNR `47.93 dB`) | — | `90.69 ms` | `91.55 ms` | `3,236 mJ` (`59.4 W`) |
 | **Motubrain 2.0 Nano 26L** (`Motubrain2.0-Nano-Base`, `streams.1`, `ode=5`) | **`73.05 ms`** (`MXFP8-VEC32`, Cos `0.9990`, `13.7 Hz`) | **`87.67 ms`** (SNR `43.01 dB`) | — | `93.17 ms` | `95.53 ms` | `4,595 mJ` (`62.9 W`) |
 
+#### Hardware Resource & Power Telemetry (`tegrastats` + `nvidia-smi`, Idle `VIN ≈ 20.1 W`)
+
+| Engine & Model | Precision | CPU Avg (1-Core Peak) | GPU Util | Unified RAM Δ | `VDD_GPU` | Total `VIN` | Energy / Infer |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **EmbodiedRT SmolVLA 16L** | `FP8-Mixed` | `4.9%` (`93%`) | `94.0%` | `+1,402 MB` | **`13.9 W`** | **`41.1 W`** | **`524 mJ`** (`-33%`) |
+| **TensorRT 10.16.2 SmolVLA 16L** | `FP16` | `1.4%` (`53%`) | `95.7%` | `+225 MB` | `24.4 W` | `61.0 W` | `778 mJ` |
+| **EmbodiedRT GR00T N1.7 32L** | `FP8-E4M3` | `5.4%` (`100%`) | `53.3%` | `+7,015 MB` \* | **`11.1 W`** | **`44.0 W`** | **`1,115 mJ`** (`-46%`) |
+| **TensorRT 10.16.2 GR00T N1.7 32L** | `FP16` | `2.7%` (`100%`) | `86.4%` | `+1,243 MB` | `28.1 W` | `70.2 W` | `2,066 mJ` |
+| **EmbodiedRT π0.5 18L** | `BF16` | `3.6%` (`100%`) | `70.0%` | `+2,241 MB` | **`14.1 W`** | **`47.0 W`** | **`1,884 mJ`** (`-37%`) |
+| **TensorRT 10.16.2 π0.5 18L** | `FP16` | `1.3%` (`46%`) | `89.4%` | `+235 MB` | `21.3 W` | `52.7 W` | `2,969 mJ` |
+| **PyTorch 2.11 π0.5 18L** | `BF16` Eager | `10.0%` (`100%`) | **`3.3%`** | `+2,787 MB` | `6.6 W` | `29.4 W` | `1,808 mJ` (starved) |
+| **EmbodiedRT Cosmos-Policy 28L** | `FP8-Mixed` | `3.6%` (`100%`) | `82.7%` | `+4,002 MB` | `18.2 W` | `59.4 W` | `3,236 mJ` |
+| **EmbodiedRT Motubrain 2.0 Nano 26L** | `MXFP8-VEC32` | `3.2%` (`100%`) | `86.4%` | `+16,073 MB` \* | `19.0 W` | `62.9 W` | `4,595 mJ` |
+
+> \* Multi-stream `.safetensors` checkpoints (`GR00T N1.7` 6.5 GB dual-shard, `Motubrain 2.0 Nano` 16.68 GB 3-stream) currently retain host buffers in unified RAM until archive drop; streaming per-tensor upload (planned for `v0.2`) cuts steady-state RAM Δ by 3–5×.
 > - **`torch.compile`** crashes on Jetson Thor Blackwell `sm_110a` across all 5 models (`ptxas-blackwell` / `InductorError`).
 > - **Co-located 50 Hz Soak**: P0 `SmolVLA` running alongside `44,209` concurrent P2 GPU GEMMs sustains **`+1.6%` p99 jitter** (`14.34 → 14.57 ms`), `0` dropped frames, `0` runtime allocations; `ACT` edge fallback runs in **`0.41 ms` (`2440 Hz`)**.
 > - Full CPU/GPU/Unified-RAM/power telemetry, GRPO/PPO RL gate results, bottleneck analysis, and reproduction scripts are in [benchmarks/README.md](benchmarks/README.md).
