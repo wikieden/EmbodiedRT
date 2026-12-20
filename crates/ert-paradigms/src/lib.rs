@@ -9,7 +9,11 @@ pub use adapter::{
     CompiledExecutionPlan, EmbodiedOptimizer, ExecutionMode, KvMode, ModelAdapter, ModelManifest,
     ObservationFrame, ParadigmKind,
 };
-pub use adapters::{GrootN17Adapter, Pi05Adapter, SmolVlaAdapter};
+pub use adapters::{
+    BimanualActionStep, CosmosPolicyAdapter, CosmosPolicyStepOutput, CosmosPolicyWamRunner,
+    Groot2Adapter, Groot2Day1Runner, GrootN17Adapter, Motus2Adapter, Motus2ExpertMask,
+    Motus2StepOutput, Motus2WamRunner, Pi05Adapter, SmolVlaAdapter,
+};
 pub use weights::{SafetensorsArchive, ShardedSafetensors, TensorMeta, WeightError};
 
 use ert_kernels::{rmsnorm_fp32_acc, unified_preprocess_rgb_u8};
@@ -88,6 +92,117 @@ mod tests {
         let pi05 = Pi05Adapter::base_3b().compile_plan(512);
         assert_eq!(pi05.model_id, "openpi/pi0.5-base");
         assert!(pi05.decoupled_cadence); // 20 Hz VLM + 50 Hz Flow
+    }
+
+    #[test]
+    fn p1_wam_adapters_compile_plans_and_execute_modes() {
+        // 1. Cosmos-Policy: Rolling KV + Causal 3D VAE bypass on Policy vs Simulator/Value
+        let cosmos_plan = CosmosPolicyAdapter::predict2_2b().compile_plan(256);
+        assert_eq!(cosmos_plan.model_id, "nvidia/Cosmos-Policy-Predict2-2B");
+        assert_eq!(cosmos_plan.paradigm, ParadigmKind::VideoWam);
+        assert_eq!(cosmos_plan.kv_mode, KvMode::Rolling);
+        assert!(cosmos_plan.cuda_graph_ode_eligible);
+        assert!(cosmos_plan.decoupled_cadence);
+
+        let mut cosmos = CosmosPolicyWamRunner::new(4, 16, 8, 16, 14, 4);
+        let rgb = [110_u8, 130, 150, 90, 100, 120];
+        let pol = cosmos.step(&rgb, ExecutionMode::Policy, true);
+        assert!(pol.vae_bypassed);
+        assert!(pol.predicted_video_latent.is_none());
+        assert_eq!(pol.dit_cache_hits, 2); // 4 steps -> steps 1 & 3 reuse cached DiT features
+        assert_eq!(pol.actions.len(), 16 * 14);
+
+        let sim = cosmos.step(&rgb, ExecutionMode::Simulator, false);
+        assert!(!sim.vae_bypassed);
+        assert_eq!(sim.predicted_video_latent.as_ref().unwrap().len(), 8);
+        assert_eq!(sim.dit_cache_hits, 0);
+
+        let val = cosmos.step(&rgb, ExecutionMode::Value, true);
+        assert!(val.value_estimate.unwrap().is_finite());
+
+        // Long-horizon RollingKvWindow stays strictly bounded at sink(4) + window(16) = 20
+        for _ in 0..40 {
+            let out = cosmos.step(&rgb, ExecutionMode::Policy, true);
+            assert!(out.active_kv_tokens <= 20);
+        }
+
+        // 2. Motus 2.0: MoT mode masking + tactile validation
+        let motus_plan = Motus2Adapter::base().compile_plan(512);
+        assert_eq!(motus_plan.model_id, "motus-robotics/Motus-2.0");
+        assert_eq!(motus_plan.kv_mode, KvMode::Rolling);
+        let mut motus = Motus2WamRunner::new(64, 4, 16, 8, 32, 16, 5);
+        let tac_ok = vec![0.1_f32; 64];
+        let m_pol = motus.step(&rgb, &tac_ok, ExecutionMode::Policy).unwrap();
+        assert!(!m_pol.mask.video_wan && m_pol.mask.action_flow && m_pol.mask.tactile_encoder);
+        assert!(m_pol.actions.is_some() && m_pol.video_latent.is_none());
+
+        let m_sim = motus.step(&rgb, &tac_ok, ExecutionMode::Simulator).unwrap();
+        assert!(m_sim.mask.video_wan && m_sim.video_latent.is_some());
+
+        let m_val = motus.step(&rgb, &tac_ok, ExecutionMode::Value).unwrap();
+        assert!(m_val.mask.value_head && m_val.actions.is_none() && m_val.value_score.is_some());
+
+        // Boundary check: wrong tactile channel count rejected
+        assert!(motus.step(&rgb, &[0.1_f32; 8], ExecutionMode::Policy).is_err());
+
+        // 3. GR00T 2 Day-1 Reserve: schema validation + bimanual state-relative actions
+        let g2_plan = Groot2Adapter::day1_bimanual().compile_plan(512);
+        assert_eq!(g2_plan.model_id, "nvidia/GR00T-2");
+        assert!(g2_plan.decoupled_cadence); // 10 Hz VLM + 50 Hz DiT
+        assert!(Groot2Adapter::validate_checkpoint_schema(&[
+            "backbone.vlm.layers.0.weight",
+            "tactile_encoder.proj.weight",
+            "action_head.dit.blocks.0.attn.weight",
+            "action_head.bimanual_out_proj.weight",
+        ])
+        .is_ok());
+        let missing = Groot2Adapter::validate_checkpoint_schema(&["backbone.vlm.layers.0.weight"]).unwrap_err();
+        assert_eq!(missing.len(), 3);
+
+        let mut g2 = Groot2Day1Runner::new(4, 16, 8);
+        let tac128 = vec![0.2_f32; 128];
+        let state44 = vec![0.5_f32; 44];
+        let chunk = g2.step_state_relative(&rgb, &tac128, &state44).unwrap();
+        assert_eq!(chunk.len(), 40 * 44);
+        let step0 = BimanualActionStep::from_slice(&chunk[0..44]).unwrap();
+        assert_eq!(step0.left_arm.len(), 7);
+        assert_eq!(step0.right_hand.len(), 12);
+        assert_eq!(step0.torso.len(), 6);
+        assert!(g2.step_state_relative(&rgb, &tac128, &[0.0_f32; 10]).is_err());
+    }
+
+    #[cfg(feature = "cuda-nvrtc")]
+    #[test]
+    fn cuda_cosmos_policy_28layer_wam_dit_graph_bench() {
+        use crate::adapters::cosmos_policy::cuda_wam::{ACTION_DIM, CosmosPolicyDitCuda};
+        use ert_kernels::CudaKernelContext;
+        use ert_tensor::CudaRuntime;
+
+        let rt = CudaRuntime::new(0).expect("CUDA init failed");
+        let kernels = CudaKernelContext::with_context_and_stream(rt.context().clone(), rt.stream().clone())
+            .expect("NVRTC init failed");
+        let (horizon, ode_steps) = (16usize, 4usize);
+        let mut dit = CosmosPolicyDitCuda::new_synthetic(&rt, horizon, ode_steps).expect("CosmosPolicyDitCuda init failed");
+        let key = dit.capture_ode_graph(&rt, &kernels).expect("CosmosPolicy CudaGraph capture failed");
+        let init_noise: Vec<f32> = (0..horizon * ACTION_DIM).map(|i| ((i as f32) * 0.01).sin()).collect();
+        let out = dit.replay_ode_graph(&rt, &key, &init_noise).expect("CosmosPolicy replay failed");
+        assert_eq!(out.len(), horizon * ACTION_DIM);
+        assert!(out.iter().all(|v| v.is_finite()));
+
+        let iters = 30;
+        let mut ms = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = std::time::Instant::now();
+            let _ = dit.replay_ode_graph(&rt, &key, &init_noise).unwrap();
+            ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "[Cosmos-Policy-Predict2-2B 28L DiT WAM BF16 + CudaGraph (VAE Bypass)] H={horizon}, D={ACTION_DIM}, ode={ode_steps}: p50={:.2} ms, p99={:.2} ms ({:.1} Hz)",
+            ms[iters / 2],
+            ms[(iters * 99) / 100],
+            1000.0 / ms[iters / 2]
+        );
     }
 
     #[cfg(feature = "cuda-nvrtc")]

@@ -78,8 +78,8 @@ impl EmbodiedOptimizer {
         let decoupled_cadence = manifest.vlm_hz < manifest.control_hz;
         let cuda_graph_ode_eligible = matches!(
             manifest.paradigm,
-            ParadigmKind::FlowActionExpert | ParadigmKind::EdgeSmall
-        );
+            ParadigmKind::FlowActionExpert | ParadigmKind::EdgeSmall | ParadigmKind::VideoWam
+        ) && manifest.ode_steps > 0;
 
         let head_dim = (manifest.expert_hidden / manifest.num_heads.max(1)).max(1);
         let total_tokens = prefix_bucket + manifest.action_horizon;
