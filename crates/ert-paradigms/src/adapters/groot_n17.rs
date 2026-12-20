@@ -428,9 +428,7 @@ pub mod cuda_dit {
                                     3 * d,
                                 )?,
                             }
-                            kernels.transpose_shd_to_hsd_bf16_cuda(&self.qkv_bf16, &mut self.q_hsd_bf16, h, nh, hd, 3 * d, 0).map_err(map_k)?;
-                            kernels.transpose_shd_to_hsd_bf16_cuda(&self.qkv_bf16, &mut self.k_hsd_bf16, h, nh, hd, 3 * d, d).map_err(map_k)?;
-                            kernels.transpose_shd_to_hsd_bf16_cuda(&self.qkv_bf16, &mut self.v_hsd_bf16, h, nh, hd, 3 * d, 2 * d).map_err(map_k)?;
+                            kernels.qkv_split_transpose_bf16_cuda(&self.qkv_bf16, &mut self.q_hsd_bf16, &mut self.k_hsd_bf16, &mut self.v_hsd_bf16, h, nh, hd).map_err(map_k)?;
                             rt.bmm_bf16(
                                 &self.q_hsd_bf16,
                                 &self.k_hsd_bf16,
@@ -483,13 +481,12 @@ pub mod cuda_dit {
                             )?;
                         }
                     }
-                    kernels
-                        .add_bf16_to_f32_inplace_cuda(&mut self.h_f32, &self.attn_out_bf16, h * d)
-                        .map_err(map_k)?;
-
-                    // FFN: LayerNorm(->FP8) -> Linear(1536->6144) -> GELU(->FP8) -> Linear(6144->1536) + residual
+                    // FFN: fused Add+LayerNorm -> Linear+GELU epilogue (BF16) or FP8 -> Linear + residual
                     match (&blk.ff1_w, &blk.ff2_w) {
                         (LinearWeight::Fp8(w1), LinearWeight::Fp8(w2)) => {
+                            kernels
+                                .add_bf16_to_f32_inplace_cuda(&mut self.h_f32, &self.attn_out_bf16, h * d)
+                                .map_err(map_k)?;
                             kernels
                                 .layernorm_no_affine_f32_to_fp8_cuda(&self.h_f32, &mut self.fp8_scratch, h, d, 1e-6, 28.0)
                                 .map_err(map_k)?;
@@ -521,12 +518,16 @@ pub mod cuda_dit {
                         }
                         (LinearWeight::Bf16(w1), LinearWeight::Bf16(w2)) => {
                             kernels
-                                .layernorm_no_affine_f32_to_bf16_cuda(&self.h_f32, &mut self.norm_bf16, h, d, 1e-6)
+                                .add_layernorm_no_affine_f32_to_bf16_cuda(
+                                    &mut self.h_f32,
+                                    &self.attn_out_bf16,
+                                    &mut self.norm_bf16,
+                                    h,
+                                    d,
+                                    1e-6,
+                                )
                                 .map_err(map_k)?;
-                            rt.linear_bf16(&self.norm_bf16, w1, Some(&blk.ff1_b), &mut self.ff1_bf16, h, d, ffn)?;
-                            kernels
-                                .gelu_bf16_fp32acc_cuda(&self.ff1_bf16, &mut self.ff_act_bf16, h * ffn)
-                                .map_err(map_k)?;
+                            rt.linear_bf16_gelu(&self.norm_bf16, w1, &blk.ff1_b, &mut self.ff_act_bf16, h, d, ffn)?;
                             rt.linear_bf16(&self.ff_act_bf16, w2, Some(&blk.ff2_b), &mut self.ff2_bf16, h, ffn, d)?;
                         }
                         _ => unreachable!(),

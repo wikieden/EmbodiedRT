@@ -38,11 +38,11 @@
 
 **Goal**: 3B VLA `p99 ≤ 55 ms` on Jetson Thor while co-located with NVIDIA Isaac ROS and ASR/TTS with zero dropped control frames.
 
-- [x] **M2.1a · Native Blackwell `cublasLt` FP8 (`E4M3`), 0.3s Micro-Auto-Tuner & Tensor-Core BMM Attention on `thor57`**:
-  - Implemented `CudaRuntime::linear_fp8_e4m3`, startup 16-candidate `cublasLt` Micro-Auto-Tuner, strided-batched BF16 Tensor-Core Attention (`bmm_bf16` for 32-head DiT & GQA 3:1), and fused Norm/Act→FP8 kernels.
-  - **`GR00T N1.7-3B` 32L DiT (`FP8-E4M3`)**: **`p50 = 29.27 ms` / `p99 = 31.57 ms`** (**beats NVIDIA TensorRT 10.16.2 FP16 `29.43 ms`** & PyTorch BF16 CUDAGraph `35.05 ms`), parity **`SNR = 38.60 dB`**, **`Cosine = 0.999931`**; pure **`BF16`** dropped to `37.72 ms`.
-  - **`π0.5` 18L (`BF16`)**: **`p50 = 40.08 ms` / `p99 = 48.91 ms`** (**1.41× faster than NVIDIA TensorRT 10.16.2 FP16 `56.34 ms`** & 1.13× faster than PyTorch BF16 CUDAGraph `45.17 ms`), parity **`SNR = 37.54 dB`**, **`Cosine = 0.999913`**.
-  - **`SmolVLA` 16L (`FP8-Mixed` / `BF16`)**: **`FP8-Mixed p50 = 16.77 ms` / `p99 = 17.16 ms`** (**`SNR = 30.02 dB`**, `Cosine = 0.999502`, beats PyTorch BF16 CUDAGraph `21.86 ms` by 1.30×); pure **`BF16`** dropped to **`17.93 ms`**.
+- [x] **M2.1a · Native Blackwell `cublasLt` FP8 (`E4M3`), 0.3s Micro-Auto-Tuner, Tensor-Core BMM Attention & 4-Way BF16 Fusion on `thor57`**:
+  - Implemented `CudaRuntime::linear_fp8_e4m3`, `linear_bf16_gelu` (`CUBLASLT_EPILOGUE_GELU_BIAS`), startup 16-candidate `cublasLt` Micro-Auto-Tuner, strided-batched BF16 Tensor-Core Attention (`bmm_bf16`), 1-warp zero-sync Softmax, fused `Add+RMSNorm`/`Add+LayerNorm`, and 1-launch `QKV+RoPE+Transpose`.
+  - **`GR00T N1.7-3B` 32L DiT**: **`FP8-E4M3 p50 = 25.69 ms` / `p99 = 26.01 ms`** (**13% faster than NVIDIA TensorRT 10.16.2 FP16 `29.43 ms`**, beats Phase 3 `≤ 28 ms` SLO; `SNR = 38.60 dB`, `Cosine = 0.999931`); pure **`BF16 p50 = 34.09 ms`** (**beats PyTorch BF16 CUDAGraph `35.05 ms`**, `SNR = 58.10 dB`).
+  - **`π0.5` 18L**: pure **`BF16 p50 = 40.08 ms` / `p99 = 48.91 ms`** (**1.41× faster than NVIDIA TensorRT 10.16.2 FP16 `56.34 ms`** & 1.13× faster than PyTorch BF16 CUDAGraph `45.17 ms`; `SNR = 37.54 dB`, `Cosine = 0.999913`).
+  - **`SmolVLA` 16L**: **`FP8-Mixed p50 = 13.01 ms` / `p99 = 15.35 ms`** (**within 0.26 ms of TensorRT 10.16.2 FP16 `12.75 ms`** & 1.68× faster than PyTorch BF16 CUDAGraph `21.86 ms`; `SNR = 30.02 dB`, `Cosine = 0.999502`); pure **`BF16 p50 = 18.48 ms`** (**beats PyTorch BF16 CUDAGraph `21.86 ms`**, `SNR = 55.34 dB`).
 - [ ] **M2.1b · `NVIDIA/cuda-rust` (`cutile-rs 0.4` / `cuda-oxide 0.3`) & NVFP4/Block-FP8**: Add `--features cutile` on `thor57` (`rustc 1.100.1` + CUDA 13.2) for Tile Block-Causal FlashAttention and block-scaled FP8 / NVFP4 GEMM to push `SmolVLA < 12 ms`, `GR00T N1.7 < 25 ms`, and `π0.5 < 28 ms` with `SNR ≥ 30 dB`.
 - [ ] **M2.2 · Optional `--features tensorrt` (`ert-trt-sys`)**: Support TensorRT `.engine` execution and Jetson on-chip DLA offload.
 - [ ] **M2.3 · `ert-bus` Native Rust `zenoh 1.10` & Isaac ROS NITROS**: Zero-copy multi-camera ingestion and 50 Hz async RTC action dispatch.

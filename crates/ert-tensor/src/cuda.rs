@@ -396,6 +396,129 @@ impl CudaRuntime {
         }
     }
 
+    /// Row-major BF16 Tensor Core `nn.Linear` with fused `GELU + Bias` epilogue (`CUBLASLT_EPILOGUE_GELU_BIAS`):
+    /// `out[m, n] = gelu(x[m, k] @ weight[n, k]^T + bias[n])` — eliminates standalone GELU kernel launch & DRAM round-trip!
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_bf16_gelu(
+        &self,
+        x: &CudaSlice<half::bf16>,
+        weight: &CudaSlice<half::bf16>,
+        bias: &CudaSlice<half::bf16>,
+        out: &mut CudaSlice<half::bf16>,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<(), TensorError> {
+        let map_lt = |ctx: &str, e: cudarc::cublaslt::result::CublasError| {
+            TensorError::CudaDriver(format!("cublasLt BF16 GELU {ctx}: {e:?}"))
+        };
+        let stream = &self.compute_stream;
+        let (a_ptr, _ga) = weight.device_ptr(stream);
+        let (b_ptr, _gb) = x.device_ptr(stream);
+        let (d_ptr, _gd) = out.device_ptr_mut(stream);
+        let (bp, _gbias) = bias.device_ptr(stream);
+        let (ws_ptr, _gws) = self.lt_workspace.device_ptr(stream);
+        let ws_size = self.lt_workspace.len();
+
+        unsafe {
+            let desc = lt_result::create_matmul_desc(
+                lt_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                lt_sys::cudaDataType_t::CUDA_R_32F,
+            )
+            .map_err(|e| map_lt("create_matmul_desc", e))?;
+            let trans_a: i32 = 1;
+            let trans_b: i32 = 0;
+            let ep = lt_sys::cublasLtEpilogue_t::CUBLASLT_EPILOGUE_GELU_BIAS;
+            let bp_ptr = bp as *const core::ffi::c_void;
+            let b_dtype = lt_sys::cudaDataType_t::CUDA_R_16BF;
+            let _ = lt_result::set_matmul_desc_attribute(
+                desc,
+                lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSA,
+                &trans_a as *const _ as *const _,
+                core::mem::size_of_val(&trans_a),
+            );
+            let _ = lt_result::set_matmul_desc_attribute(
+                desc,
+                lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSB,
+                &trans_b as *const _ as *const _,
+                core::mem::size_of_val(&trans_b),
+            );
+            let _ = lt_result::set_matmul_desc_attribute(
+                desc,
+                lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_EPILOGUE,
+                &ep as *const _ as *const _,
+                core::mem::size_of_val(&ep),
+            );
+            let _ = lt_result::set_matmul_desc_attribute(
+                desc,
+                lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+                &bp_ptr as *const _ as *const _,
+                core::mem::size_of_val(&bp_ptr),
+            );
+            let _ = lt_result::set_matmul_desc_attribute(
+                desc,
+                lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE,
+                &b_dtype as *const _ as *const _,
+                core::mem::size_of_val(&b_dtype),
+            );
+
+            let a_layout = lt_result::create_matrix_layout(lt_sys::cudaDataType_t::CUDA_R_16BF, k as u64, n as u64, k as i64)
+                .map_err(|e| map_lt("a_layout", e))?;
+            let b_layout = lt_result::create_matrix_layout(lt_sys::cudaDataType_t::CUDA_R_16BF, k as u64, m as u64, k as i64)
+                .map_err(|e| map_lt("b_layout", e))?;
+            let d_layout = lt_result::create_matrix_layout(lt_sys::cudaDataType_t::CUDA_R_16BF, n as u64, m as u64, n as i64)
+                .map_err(|e| map_lt("d_layout", e))?;
+
+            let key = AlgoKey { kind: 4, batch: 1, m, k, n, has_bias: true };
+            let res = self
+                .select_or_tune_algo(
+                    key,
+                    desc,
+                    a_ptr as *const _,
+                    a_layout,
+                    b_ptr as *const _,
+                    b_layout,
+                    d_ptr as *mut _,
+                    d_layout,
+                    ws_ptr as *mut _,
+                    ws_size,
+                )
+                .and_then(|algo| {
+                    let alpha: f32 = 1.0;
+                    let beta: f32 = 0.0;
+                    let st = lt_sys::cublasLtMatmul(
+                        self.lt_handle,
+                        desc,
+                        &alpha as *const _ as *const _,
+                        a_ptr as *const _,
+                        a_layout,
+                        b_ptr as *const _,
+                        b_layout,
+                        &beta as *const _ as *const _,
+                        d_ptr as *const _,
+                        d_layout,
+                        d_ptr as *mut _,
+                        d_layout,
+                        &algo,
+                        ws_ptr as *mut _,
+                        ws_size,
+                        stream.cu_stream() as lt_sys::cudaStream_t,
+                    );
+                    if st == lt_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                        Ok(())
+                    } else {
+                        Err(TensorError::CudaDriver(format!("cublasLtMatmul BF16 GELU status={st:?}")))
+                    }
+                });
+
+            let _ = lt_result::destroy_matrix_layout(a_layout);
+            let _ = lt_result::destroy_matrix_layout(b_layout);
+            let _ = lt_result::destroy_matrix_layout(d_layout);
+            let _ = lt_result::destroy_matmul_desc(desc);
+            res
+        }
+    }
+
     /// Native Blackwell/Hopper FP8 (`CUDA_R_8F_E4M3`) Tensor Core `nn.Linear` via `cublasLt`:
     /// `out_bf16[m, n] = (x_fp8[m, k] * x_scale) @ (weight_fp8[n, k] * w_scale)^T (+ bias_bf16[n])`.
     /// Cuts weight memory bandwidth 2x vs BF16 while accumulating in FP32 and writing BF16.

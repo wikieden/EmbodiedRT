@@ -582,23 +582,18 @@ pub mod cuda_flow {
                                 )?,
                             }
                             kernels
-                                .rope_bf16_strided_inplace_cuda(&mut self.qkv_bf16, h, nh, hd, qkv_dim, 0, 0, 10000.0)
-                                .map_err(map_k)?;
-                            kernels
-                                .rope_bf16_strided_inplace_cuda(
-                                    &mut self.qkv_bf16,
+                                .qkv_rope_transpose_bf16_cuda(
+                                    &self.qkv_bf16,
+                                    &mut self.q_hsd_bf16,
+                                    &mut self.k_hsd_bf16,
+                                    &mut self.v_hsd_bf16,
                                     h,
+                                    nh,
                                     nkvh,
                                     hd,
-                                    qkv_dim,
-                                    q_dim,
-                                    0,
                                     10000.0,
                                 )
                                 .map_err(map_k)?;
-                            kernels.transpose_shd_to_hsd_bf16_cuda(&self.qkv_bf16, &mut self.q_hsd_bf16, h, nh, hd, qkv_dim, 0).map_err(map_k)?;
-                            kernels.transpose_shd_to_hsd_bf16_cuda(&self.qkv_bf16, &mut self.k_hsd_bf16, h, nkvh, hd, qkv_dim, q_dim).map_err(map_k)?;
-                            kernels.transpose_shd_to_hsd_bf16_cuda(&self.qkv_bf16, &mut self.v_hsd_bf16, h, nkvh, hd, qkv_dim, q_dim + kv_dim).map_err(map_k)?;
                             rt.bmm_bf16(
                                 &self.q_hsd_bf16,
                                 &self.k_hsd_bf16,
@@ -651,13 +646,12 @@ pub mod cuda_flow {
                             )?;
                         }
                     }
-                    kernels
-                        .add_bf16_to_f32_inplace_cuda(&mut self.h_buf, &self.attn_out_bf16, h * d)
-                        .map_err(map_k)?;
-
-                    // Fused Gate+Up GEMM (FP8 or BF16) + packed SwiGLU MLP + BF16 down_proj (outlier-safe)
+                    // Fused Add+RMSNorm + Gate+Up GEMM + packed SwiGLU MLP + BF16 down_proj
                     match (&layer.gate_up_proj, &layer.down_proj) {
                         (LinearWeight::Fp8(w1), LinearWeight::Bf16(w2)) => {
+                            kernels
+                                .add_bf16_to_f32_inplace_cuda(&mut self.h_buf, &self.attn_out_bf16, h * d)
+                                .map_err(map_k)?;
                             kernels
                                 .rmsnorm_f32_to_fp8_cuda(&self.h_buf, &layer.post_norm, &mut self.fp8_scratch, h, d, 1e-5, 28.0)
                                 .map_err(map_k)?;
@@ -679,7 +673,15 @@ pub mod cuda_flow {
                         }
                         (LinearWeight::Bf16(w1), LinearWeight::Bf16(w2)) => {
                             kernels
-                                .rmsnorm_f32_to_bf16_cuda(&self.h_buf, &layer.post_norm, &mut self.norm_bf16, h, d, 1e-5)
+                                .add_rmsnorm_f32_to_bf16_cuda(
+                                    &mut self.h_buf,
+                                    &self.attn_out_bf16,
+                                    &layer.post_norm,
+                                    &mut self.norm_bf16,
+                                    h,
+                                    d,
+                                    1e-5,
+                                )
                                 .map_err(map_k)?;
                             rt.linear_bf16(&self.norm_bf16, w1, None, &mut self.mlp_gate_up_bf16, h, d, 2 * mlp)?;
                             kernels
