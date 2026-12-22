@@ -884,7 +884,12 @@ impl FastRuaMoe35BCuda {
                 active_experts: MoeExpertBank { gate_up, down },
             });
         }
-        let final_norm = up_f32(&format!("{base_pref}.norm.weight"))?;
+        let final_norm_name = if is_qwen4 {
+            format!("{base_pref}.hyper_connection_mixer.hc_norm.weight")
+        } else {
+            format!("{base_pref}.norm.weight")
+        };
+        let final_norm = up_f32(&final_norm_name)?;
         let max_qkv = dims.linear_qkv_dim.max(dims.full_q_dim);
         let max_k = dims.attn_out_dim.max(dims.hidden).max(dims.shared_i).max(dims.moe_i);
         let max_sc = CudaRuntime::mxfp8_swizzled_scale_len(tokens, max_k)
@@ -1201,6 +1206,74 @@ mod tests {
                 prec.label(),
                 1000.0 / p50,
                 snr >= 30.0
+            );
+        }
+    }
+
+    /// Runs full BF16 vs MXFP8-MLP/BF16-Attn vs NVFP4-MLP/BF16-Attn vs MXFP8-Mix vs NVFP4-Mix
+    /// latency + SNR/Cosine parity audit on real 35B-A3B MoE (Qwen3.5 or Qwen4-MoE).
+    #[test]
+    fn cuda_fast_rua_moe_parity_audit() {
+        let path = std::env::var("FAST_RUA_35B_DIR")
+            .unwrap_or_else(|_| "/home/robotic/models/fast_rua_qwen4_35b".to_string());
+        if !std::path::Path::new(&path).exists() {
+            println!("[SKIP] 35B-A3B MoE checkpoint not found at {path}");
+            return;
+        }
+        let rt = CudaRuntime::new(0).expect("CUDA init failed");
+        let kernels = CudaKernelContext::with_context_and_stream(rt.context().clone(), rt.stream().clone())
+            .expect("NVRTC init failed");
+        let archive = ShardedSafetensors::from_dir(&path).expect("open 35B-A3B MoE");
+        let t_ref = std::time::Instant::now();
+        let mut m_bf16 = FastRuaMoe35BCuda::from_safetensors(&archive, &rt, 1, FastRuaPrecision::Bf16)
+            .expect("FastRuaMoe35BCuda BF16 load");
+        let load_bf16 = t_ref.elapsed().as_secs_f64();
+        let d = m_bf16.dims;
+        let k_bf16 = m_bf16.capture_graph(&rt, &kernels).unwrap();
+        let x: Vec<f32> = (0..d.hidden).map(|i| ((i as f32) * 0.013).sin() * 0.25).collect();
+        for _ in 0..3 {
+            let _ = m_bf16.replay(&rt, &k_bf16, &x).unwrap();
+        }
+        let mut ms_ref = Vec::with_capacity(20);
+        let mut ref_out = Vec::new();
+        for _ in 0..20 {
+            let t0 = std::time::Instant::now();
+            ref_out = m_bf16.replay(&rt, &k_bf16, &x).unwrap();
+            ms_ref.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        ms_ref.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "[PARITY AUDIT 35B-A3B MoE ({}L H={} E={}x{} Top{}) {:<20}] load={load_bf16:.2}s | p50={:.2} ms ({:.1} tok/s) | REF BF16",
+            d.layers, d.hidden, d.num_experts, d.moe_i, d.top_k, "BF16", ms_ref[10], 1000.0 / ms_ref[10]
+        );
+        drop(m_bf16);
+
+        for prec in [
+            FastRuaPrecision::Mxfp8MlpBf16Attn,
+            FastRuaPrecision::Nvfp4MlpBf16Attn,
+            FastRuaPrecision::Mxfp8Mix,
+            FastRuaPrecision::Nvfp4Mix,
+        ] {
+            let t_l = std::time::Instant::now();
+            let mut m = FastRuaMoe35BCuda::from_safetensors(&archive, &rt, 1, prec).unwrap();
+            let load_s = t_l.elapsed().as_secs_f64();
+            let k = m.capture_graph(&rt, &kernels).unwrap();
+            for _ in 0..3 {
+                let _ = m.replay(&rt, &k, &x).unwrap();
+            }
+            let mut ms = Vec::with_capacity(20);
+            let mut out = Vec::new();
+            for _ in 0..20 {
+                let t0 = std::time::Instant::now();
+                out = m.replay(&rt, &k, &x).unwrap();
+                ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let (snr, cos) = snr_and_cosine(&ref_out, &out);
+            let p50 = ms[10];
+            println!(
+                "[PARITY AUDIT 35B-A3B MoE ({}L H={} E={}x{} Top{}) {:<20}] load={load_s:.2}s | p50={p50:.2} ms ({:.1} tok/s) | SNR={snr:.2} dB | Cosine={cos:.6} | gate(>=30dB)={}",
+                d.layers, d.hidden, d.num_experts, d.moe_i, d.top_k, prec.label(), 1000.0 / p50, snr >= 30.0
             );
         }
     }
