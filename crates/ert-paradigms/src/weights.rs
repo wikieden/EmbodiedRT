@@ -659,6 +659,14 @@ impl ShardedSafetensors {
         self.index.len()
     }
 
+    pub fn list_tensors(&self) -> Result<Vec<TensorMeta>, WeightError> {
+        let mut all = Vec::with_capacity(self.index.len());
+        for shard in &self.shards {
+            all.extend(shard.list_tensors()?);
+        }
+        Ok(all)
+    }
+
     fn shard_for(&self, name: &str) -> Result<&SafetensorsArchive, WeightError> {
         let &idx = self
             .index
