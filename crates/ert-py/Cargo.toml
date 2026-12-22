@@ -1,6 +1,6 @@
 [package]
 name = "ert-py"
-version = "0.1.0"
+version = "0.2.1"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -18,4 +18,5 @@ half = { version = "2.7", optional = true }
 ert-tensor = { path = "../ert-tensor" }
 ert-kernels = { path = "../ert-kernels" }
 ert-parity = { path = "../ert-parity" }
+ert-realtime = { path = "../ert-realtime" }
 ert-paradigms = { path = "../ert-paradigms" }

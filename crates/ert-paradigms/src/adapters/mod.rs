@@ -12,6 +12,8 @@ pub mod act_edge;
 pub mod ar_vla;
 pub mod cosmos_policy;
 pub mod dreamzero;
+#[cfg(feature = "cuda-nvrtc")]
+pub mod fast_rua_cuda;
 pub mod groot2;
 pub mod groot_n17;
 pub mod motus2;

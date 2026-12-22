@@ -144,8 +144,16 @@ impl ModelRegistry {
         });
         reg.register(ModelRegistration {
             canonical_key: "Fast-RUA",
-            static_model_id: "roboterax/Fast-RUA-Qwen",
-            arch_aliases: &["fast-rua", "fast_rua", "fastrua", "roboterax/fast-rua"],
+            static_model_id: "Haodong082399/Fast-RUA-4B-SFT",
+            arch_aliases: &[
+                "fast-rua",
+                "fast_rua",
+                "fastrua",
+                "fast_rua_4b",
+                "roboterax/fast-rua",
+                "qwen3_5",
+                "qwen3_5forconditionalgeneration",
+            ],
             default_spec: fast_rua_default_spec,
             hydrate_from_json: hydrate_common_json,
         });
@@ -352,6 +360,7 @@ fn hydrate_common_json(json: &JsonValue, spec: &mut ModelSpec) {
         "expert_layers",
         "num_hidden_layers",
         "num_layers",
+        "text_config.num_hidden_layers",
         "action_head_cfg.diffusion_model_cfg.num_layers",
         "expert_config.num_hidden_layers",
     ] {
@@ -366,6 +375,7 @@ fn hydrate_common_json(json: &JsonValue, spec: &mut ModelSpec) {
     for path in [
         "expert_hidden",
         "hidden_size",
+        "text_config.hidden_size",
         "action_head_cfg.hidden_size",
         "expert_config.hidden_size",
     ] {
@@ -377,7 +387,11 @@ fn hydrate_common_json(json: &JsonValue, spec: &mut ModelSpec) {
         }
     }
     // Heads
-    for path in ["num_attention_heads", "action_head_cfg.diffusion_model_cfg.num_attention_heads"] {
+    for path in [
+        "num_attention_heads",
+        "text_config.num_attention_heads",
+        "action_head_cfg.diffusion_model_cfg.num_attention_heads",
+    ] {
         if let Some(v) = json.get_path(path).and_then(JsonValue::as_usize) {
             if v > 0 {
                 spec.num_heads = v;
@@ -385,7 +399,11 @@ fn hydrate_common_json(json: &JsonValue, spec: &mut ModelSpec) {
             }
         }
     }
-    for path in ["num_key_value_heads", "expert_config.num_key_value_heads"] {
+    for path in [
+        "num_key_value_heads",
+        "text_config.num_key_value_heads",
+        "expert_config.num_key_value_heads",
+    ] {
         if let Some(v) = json.get_path(path).and_then(JsonValue::as_usize) {
             if v > 0 {
                 spec.num_kv_heads = v;

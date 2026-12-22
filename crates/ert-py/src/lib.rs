@@ -3,11 +3,19 @@
 //! Hard invariant: `Engine.infer(...)` immediately releases the Python GIL via
 //! `py.allow_threads(...)` so Python never introduces jitter into 20-50 Hz control loops.
 
+use std::path::Path;
+
 use ert_kernels::{PreprocessConfig, preprocess_rgb_u8_chw_into};
-use ert_paradigms::FlowActionExpertRunner;
+use ert_paradigms::{
+    CameraCalibration, ConfigOverrides, FlowActionExpertRunner, ModelRegistry, RuaProfile,
+    RuaSpatialWorkspace,
+};
 use ert_parity::{
     RlGateThresholds, check_layer_parity, evaluate_gaussian_action_policy_rl_gate,
     evaluate_rl_logprob_trajectory, rl_mismatch_ratio,
+};
+use ert_realtime::{
+    GuardThresholds, GuardedSubgoalExecutor, SensorFeedback, SubgoalPrimitive,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -391,6 +399,175 @@ impl Engine {
     }
 }
 
+/// Resolves a checkpoint directory or architecture alias via `ModelRegistry` with optional `key=val` overrides.
+#[pyfunction]
+#[pyo3(signature = (target, overrides=None, prefix_bucket=256))]
+fn resolve_model<'py>(
+    py: Python<'py>,
+    target: &str,
+    overrides: Option<Vec<String>>,
+    prefix_bucket: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let ov = ConfigOverrides::parse_pairs(&overrides.unwrap_or_default())
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let reg = ModelRegistry::builtin();
+    let p = Path::new(target);
+    let resolved = if p.is_dir() {
+        reg.resolve_from_dir(p, &ov, prefix_bucket)
+    } else {
+        reg.resolve_by_name(target, &ov, prefix_bucket)
+    }
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let d = PyDict::new(py);
+    d.set_item("arch_key", resolved.spec.arch_key)?;
+    d.set_item("model_id", resolved.plan.model_id)?;
+    d.set_item("paradigm", format!("{:?}", resolved.spec.paradigm))?;
+    d.set_item("default_dtype", resolved.spec.quant_policy.default_dtype.as_str())?;
+    d.set_item("expert_layers", resolved.spec.expert_layers)?;
+    d.set_item("expert_hidden", resolved.spec.expert_hidden)?;
+    d.set_item("action_horizon", resolved.spec.action_horizon)?;
+    d.set_item("action_dim", resolved.spec.action_dim)?;
+    d.set_item("ode_steps", resolved.spec.ode_steps)?;
+    d.set_item("estimated_kv_bytes", resolved.plan.estimated_kv_bytes)?;
+    Ok(d)
+}
+
+/// Deterministic Rust RUA Runtime exposed to Python agents (`Fast-RUA` / `Native-RUA` / `uni-robot-agent`):
+/// combines calibrated 2D->3D anchor triangulation, `StateVersionedMemory`, and `GuardedSubgoalExecutor`.
+#[pyclass(name = "RuaRuntime")]
+struct PyRuaRuntime {
+    ws: RuaSpatialWorkspace,
+    exec: GuardedSubgoalExecutor,
+}
+
+#[pymethods]
+impl PyRuaRuntime {
+    #[new]
+    #[pyo3(signature = (profile="fast_rua", max_reproj_err_px=2.0, max_contact_force_n=25.0, max_slip_mm=3.5, watchdog_timeout_ms=300.0))]
+    fn new(
+        profile: &str,
+        max_reproj_err_px: f32,
+        max_contact_force_n: f32,
+        max_slip_mm: f32,
+        watchdog_timeout_ms: f64,
+    ) -> PyResult<Self> {
+        let prof = match profile {
+            "fast_rua" => RuaProfile::FastRuaTools,
+            "native_rua" => RuaProfile::NativeRuaAnchors,
+            "openrua_hybrid" => RuaProfile::OpenRuaHybrid,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown RUA profile '{other}', expected fast_rua | native_rua | openrua_hybrid"
+                )));
+            }
+        };
+        Ok(Self {
+            ws: RuaSpatialWorkspace::new(prof, max_reproj_err_px),
+            exec: GuardedSubgoalExecutor::new(GuardThresholds {
+                max_contact_force_n,
+                max_slip_mm,
+                min_grasp_width_mm: 2.0,
+                watchdog_timeout_ms,
+            }),
+        })
+    }
+
+    /// Triangulates a 3D object anchor from two calibrated RGB camera views and stores it in `StateVersionedMemory`.
+    #[pyo3(signature = (key, cam1_intr, cam1_pos, cam1_rot, uv1, cam2_intr, cam2_pos, cam2_rot, uv2))]
+    fn ground_anchor_two_view<'py>(
+        &mut self,
+        py: Python<'py>,
+        key: &str,
+        cam1_intr: [f32; 4],
+        cam1_pos: [f32; 3],
+        cam1_rot: [[f32; 3]; 3],
+        uv1: [f32; 2],
+        cam2_intr: [f32; 4],
+        cam2_pos: [f32; 3],
+        cam2_rot: [[f32; 3]; 3],
+        uv2: [f32; 2],
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let c1 = CameraCalibration {
+            fx: cam1_intr[0],
+            fy: cam1_intr[1],
+            cx: cam1_intr[2],
+            cy: cam1_intr[3],
+            cam_pos_world: cam1_pos,
+            r_cam_to_world: cam1_rot,
+        };
+        let c2 = CameraCalibration {
+            fx: cam2_intr[0],
+            fy: cam2_intr[1],
+            cx: cam2_intr[2],
+            cy: cam2_intr[3],
+            cam_pos_world: cam2_pos,
+            r_cam_to_world: cam2_rot,
+        };
+        let a = self
+            .ws
+            .ground_anchor_two_view(key, &c1, uv1, &c2, uv2)
+            .map_err(PyValueError::new_err)?;
+        let d = PyDict::new(py);
+        d.set_item("position_m", a.position_m)?;
+        d.set_item("reprojection_err_px", a.reprojection_err_px)?;
+        d.set_item("state_version", a.state_version)?;
+        Ok(d)
+    }
+
+    /// Executes a guarded RUA primitive (`move_relative`, `grasp`, `hold`, `delegate_vla`, `capture_scene`)
+    /// and returns a structured `ExecutionReceipt` dict; automatically marks dirty on slip/stall.
+    #[pyo3(signature = (kind, anchor_id="", offset_m=[0.0, 0.0, 0.0], target_force_n=12.0, policy_key="SmolVLA", horizon_steps=50, contact_force_n=3.0, slip_mm=0.0, gripper_width_mm=30.0, elapsed_ms=20.0, ee_pos_m=[0.0, 0.0, 0.0]))]
+    fn execute_guarded<'py>(
+        &mut self,
+        py: Python<'py>,
+        kind: &str,
+        anchor_id: &str,
+        offset_m: [f32; 3],
+        target_force_n: f32,
+        policy_key: &str,
+        horizon_steps: usize,
+        contact_force_n: f32,
+        slip_mm: f32,
+        gripper_width_mm: f32,
+        elapsed_ms: f64,
+        ee_pos_m: [f32; 3],
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let prim = match kind {
+            "capture_scene" => SubgoalPrimitive::CaptureScene,
+            "move_relative" => SubgoalPrimitive::MoveRelative {
+                anchor_id: anchor_id.to_string(),
+                offset_m,
+            },
+            "grasp" => SubgoalPrimitive::Grasp { target_force_n },
+            "hold" => SubgoalPrimitive::Hold { duration_ms: elapsed_ms },
+            "delegate_vla" => SubgoalPrimitive::DelegateVla {
+                policy_key: policy_key.to_string(),
+                horizon_steps,
+            },
+            "finish" => SubgoalPrimitive::Finish,
+            other => return Err(PyValueError::new_err(format!("unknown primitive '{other}'"))),
+        };
+        let fb = SensorFeedback {
+            contact_force_n,
+            slip_mm,
+            gripper_width_mm,
+            elapsed_ms,
+            ee_pos_m,
+        };
+        let r = self.exec.execute(&prim, fb, self.ws.memory.current_version());
+        if r.requires_regrounding && !anchor_id.is_empty() {
+            self.ws.memory.mark_dirty(anchor_id);
+        }
+        let d = PyDict::new(py);
+        d.set_item("status", format!("{:?}", r.status))?;
+        d.set_item("state_version", r.state_version)?;
+        d.set_item("failover_state", format!("{:?}", r.failover_state))?;
+        d.set_item("requires_regrounding", r.requires_regrounding)?;
+        d.set_item("diagnostic", r.diagnostic)?;
+        Ok(d)
+    }
+}
+
 #[pymodule]
 fn embodiedrt(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(preprocess_rgb_u8, m)?)?;
@@ -399,6 +576,8 @@ fn embodiedrt(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(audit_rl_trajectory, m)?)?;
     m.add_function(wrap_pyfunction!(audit_rl_action_policy, m)?)?;
     m.add_function(wrap_pyfunction!(bf16_whitelist_json, m)?)?;
+    m.add_function(wrap_pyfunction!(resolve_model, m)?)?;
     m.add_class::<Engine>()?;
+    m.add_class::<PyRuaRuntime>()?;
     Ok(())
 }
