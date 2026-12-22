@@ -910,6 +910,204 @@ impl CudaRuntime {
         }
     }
 
+    /// Computes NVIDIA Blackwell `cublasLt` 128×4 swizzled scale buffer length (in bytes)
+    /// for a `[rows, k]` **NVFP4 (`VEC16_UE4M3`)** matrix (`k` must be a multiple of 16).
+    pub fn nvfp4_swizzled_scale_len(rows: usize, k: usize) -> usize {
+        let k_blocks = k.div_ceil(16);
+        let r_tiles = rows.div_ceil(128);
+        let k_tiles = k_blocks.div_ceil(4);
+        r_tiles * k_tiles * 512
+    }
+
+    /// Computes NVIDIA Blackwell `cublasLt` 128×4 swizzled byte offset for `(row, kb)`
+    /// where `kb = k_idx / 16` and `k_blocks = k / 16`.
+    #[inline]
+    pub fn nvfp4_swizzle_offset(row: usize, kb: usize, k_blocks: usize) -> usize {
+        Self::mxfp8_swizzle_offset(row, kb, k_blocks)
+    }
+
+    /// Native Blackwell (`sm_100` / `sm_110a`) 4-bit **NVFP4 (`CUDA_R_4F_E2M1`, `VEC16_UE4M3`)**
+    /// Tensor Core `nn.Linear` via `cublasLt` (`CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3 = 1`):
+    /// `out_bf16[m, n] = alpha * dequant_vec16(x_fp4[m, k], x_scales_ue4m3) @ dequant_vec16(w_fp4[n, k], w_scales_ue4m3)^T (+ bias)`.
+    /// Cuts weight memory traffic **4× vs BF16** (and **2× vs FP8**) on bandwidth-bound `B=1` DiT loops.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_nvfp4_vec16(
+        &self,
+        x_fp4_packed: &CudaSlice<u8>,
+        x_scales_ue4m3: &CudaSlice<u8>,
+        weight_fp4_packed: &CudaSlice<u8>,
+        w_scales_ue4m3: &CudaSlice<u8>,
+        alpha: f32,
+        bias_bf16: Option<&CudaSlice<half::bf16>>,
+        out_bf16: &mut CudaSlice<half::bf16>,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<(), TensorError> {
+        let map_lt = |ctx: &str, e: cudarc::cublaslt::result::CublasError| {
+            TensorError::CudaDriver(format!("cublasLt NVFP4 {ctx}: {e:?}"))
+        };
+        let stream = &self.compute_stream;
+        let (a_ptr, _ga) = weight_fp4_packed.device_ptr(stream);
+        let (b_ptr, _gb) = x_fp4_packed.device_ptr(stream);
+        let (d_ptr, _gd) = out_bf16.device_ptr_mut(stream);
+        let (a_scale_ptr, _gas) = w_scales_ue4m3.device_ptr(stream);
+        let (b_scale_ptr, _gbs) = x_scales_ue4m3.device_ptr(stream);
+        let (ws_ptr, _gws) = self.lt_workspace.device_ptr(stream);
+        let ws_size = self.lt_workspace.len();
+
+        unsafe {
+            let desc = lt_result::create_matmul_desc(
+                lt_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                lt_sys::cudaDataType_t::CUDA_R_32F,
+            )
+            .map_err(|e| map_lt("create_matmul_desc", e))?;
+
+            let trans_a: i32 = 1; // CUBLAS_OP_T
+            let trans_b: i32 = 0; // CUBLAS_OP_N
+            let scale_mode_vec16: i32 = 1; // CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3
+            let a_sc_dev = a_scale_ptr as *const core::ffi::c_void;
+            let b_sc_dev = b_scale_ptr as *const core::ffi::c_void;
+
+            let attr_a_scale_mode: lt_sys::cublasLtMatmulDescAttributes_t = core::mem::transmute(31u32);
+            let attr_b_scale_mode: lt_sys::cublasLtMatmulDescAttributes_t = core::mem::transmute(32u32);
+            // CUDA_R_4F_E2M1 = 33 (verified in CUDA 13.2 library_types.h)
+            let dtype_fp4_e2m1: lt_sys::cudaDataType_t = core::mem::transmute(33u32);
+
+            let _ = lt_result::set_matmul_desc_attribute(
+                desc,
+                lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSA,
+                &trans_a as *const _ as *const _,
+                core::mem::size_of_val(&trans_a),
+            );
+            let _ = lt_result::set_matmul_desc_attribute(
+                desc,
+                lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSB,
+                &trans_b as *const _ as *const _,
+                core::mem::size_of_val(&trans_b),
+            );
+            lt_result::set_matmul_desc_attribute(
+                desc,
+                attr_a_scale_mode,
+                &scale_mode_vec16 as *const _ as *const _,
+                core::mem::size_of_val(&scale_mode_vec16),
+            )
+            .map_err(|e| map_lt("A_SCALE_MODE=VEC16_UE4M3", e))?;
+            lt_result::set_matmul_desc_attribute(
+                desc,
+                attr_b_scale_mode,
+                &scale_mode_vec16 as *const _ as *const _,
+                core::mem::size_of_val(&scale_mode_vec16),
+            )
+            .map_err(|e| map_lt("B_SCALE_MODE=VEC16_UE4M3", e))?;
+            let _ = lt_result::set_matmul_desc_attribute(
+                desc,
+                lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                &a_sc_dev as *const _ as *const _,
+                core::mem::size_of_val(&a_sc_dev),
+            );
+            let _ = lt_result::set_matmul_desc_attribute(
+                desc,
+                lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                &b_sc_dev as *const _ as *const _,
+                core::mem::size_of_val(&b_sc_dev),
+            );
+
+            let _bias_guard;
+            if let Some(bias) = bias_bf16 {
+                let (bp, bg) = bias.device_ptr(stream);
+                _bias_guard = Some(bg);
+                let ep = lt_sys::cublasLtEpilogue_t::CUBLASLT_EPILOGUE_BIAS;
+                let bp_ptr = bp as *const core::ffi::c_void;
+                let b_dtype = lt_sys::cudaDataType_t::CUDA_R_16BF;
+                let _ = lt_result::set_matmul_desc_attribute(
+                    desc,
+                    lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_EPILOGUE,
+                    &ep as *const _ as *const _,
+                    core::mem::size_of_val(&ep),
+                );
+                let _ = lt_result::set_matmul_desc_attribute(
+                    desc,
+                    lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+                    &bp_ptr as *const _ as *const _,
+                    core::mem::size_of_val(&bp_ptr),
+                );
+                let _ = lt_result::set_matmul_desc_attribute(
+                    desc,
+                    lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE,
+                    &b_dtype as *const _ as *const _,
+                    core::mem::size_of_val(&b_dtype),
+                );
+            }
+
+            let a_layout = lt_result::create_matrix_layout(dtype_fp4_e2m1, k as u64, n as u64, k as i64)
+                .map_err(|e| map_lt("a_layout", e))?;
+            let b_layout = lt_result::create_matrix_layout(dtype_fp4_e2m1, k as u64, m as u64, k as i64)
+                .map_err(|e| map_lt("b_layout", e))?;
+            let d_layout = lt_result::create_matrix_layout(
+                lt_sys::cudaDataType_t::CUDA_R_16BF,
+                n as u64,
+                m as u64,
+                n as i64,
+            )
+            .map_err(|e| map_lt("d_layout", e))?;
+
+            let key = AlgoKey {
+                kind: 5,
+                batch: 1,
+                m,
+                k,
+                n,
+                has_bias: bias_bf16.is_some(),
+            };
+            let res = self
+                .select_or_tune_algo(
+                    key,
+                    desc,
+                    a_ptr as *const _,
+                    a_layout,
+                    b_ptr as *const _,
+                    b_layout,
+                    d_ptr as *mut _,
+                    d_layout,
+                    ws_ptr as *mut _,
+                    ws_size,
+                )
+                .and_then(|algo| {
+                    let beta: f32 = 0.0;
+                    let st = lt_sys::cublasLtMatmul(
+                        self.lt_handle,
+                        desc,
+                        &alpha as *const _ as *const _,
+                        a_ptr as *const _,
+                        a_layout,
+                        b_ptr as *const _,
+                        b_layout,
+                        &beta as *const _ as *const _,
+                        d_ptr as *const _,
+                        d_layout,
+                        d_ptr as *mut _,
+                        d_layout,
+                        &algo,
+                        ws_ptr as *mut _,
+                        ws_size,
+                        stream.cu_stream() as lt_sys::cudaStream_t,
+                    );
+                    if st == lt_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                        Ok(())
+                    } else {
+                        Err(TensorError::CudaDriver(format!("cublasLtMatmul NVFP4 status={st:?}")))
+                    }
+                });
+
+            let _ = lt_result::destroy_matrix_layout(a_layout);
+            let _ = lt_result::destroy_matrix_layout(b_layout);
+            let _ = lt_result::destroy_matrix_layout(d_layout);
+            let _ = lt_result::destroy_matmul_desc(desc);
+            res
+        }
+    }
+
     /// Row-major FP32 GEMM via `CudaBlasLT`: `c[m, n] = a[m, k] @ b[k, n]`.
     #[allow(clippy::too_many_arguments)]
     pub fn matmul_f32(
@@ -1454,5 +1652,151 @@ mod tests {
         let snr = 10.0 * (sig / (noise + 1e-12)).log10();
         println!("[ert-tensor Blackwell MXFP8 VEC32_UE8M0 GEMM [{m},{k}]x[{n},{k}]^T w/ 20x outliers] SNR={snr:.2} dB");
         assert!(snr >= 28.0, "Blackwell MXFP8 VEC32_UE8M0 SNR too low: {snr:.2} dB");
+    }
+
+    #[test]
+    fn cuda_nvfp4_vec16_blackwell_gemm_parity_and_speed() {
+        let rt = CudaRuntime::new(0).expect("CUDA init failed");
+        let (m, k, n) = (64usize, 1536usize, 6144usize); // GR00T N1.7 MLP shape!
+        let k_blocks = k / 16;
+
+        let f32_to_e2m1 = |x: f32| -> u8 {
+            let sign = if x.is_sign_negative() { 0x8u8 } else { 0u8 };
+            let ax = x.abs();
+            // E2M1 magnitudes: 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0
+            let mag = if ax < 0.25 {
+                0
+            } else if ax < 0.75 {
+                1
+            } else if ax < 1.25 {
+                2
+            } else if ax < 1.75 {
+                3
+            } else if ax < 2.5 {
+                4
+            } else if ax < 3.5 {
+                5
+            } else if ax < 5.0 {
+                6
+            } else {
+                7
+            };
+            sign | mag
+        };
+        let f32_to_ue4m3 = |val: f32| -> (u8, f32) {
+            let ax = val.abs().min(448.0);
+            if ax < 1.953125e-3 {
+                let sub = (ax * 512.0).round() as u8;
+                let c = sub.min(7);
+                return (c, (c as f32) / 512.0);
+            }
+            let bits = ax.to_bits();
+            let exp_f32 = ((bits >> 23) & 0xFF) as i32 - 127;
+            let mant_f32 = bits & 0x7F_FFFF;
+            let mut exp = exp_f32 + 7;
+            let mut m3 = (mant_f32 + (1 << 19)) >> 20;
+            if m3 >= 8 {
+                m3 = 0;
+                exp += 1;
+            }
+            if exp <= 0 {
+                return (0, 0.0);
+            }
+            if exp > 15 || (exp == 15 && m3 >= 7) {
+                return (0x7E, 448.0);
+            }
+            let code = ((exp as u8) << 3) | (m3 as u8 & 7);
+            let recon = (1.0 + (m3 as f32) / 8.0) * 2.0_f32.powi(exp - 7);
+            (code, recon)
+        };
+
+        let quantize_nvfp4 = |vals: &[f32], rows: usize| -> (Vec<u8>, Vec<u8>, f32) {
+            let global_amax = vals.iter().fold(0.0_f32, |a, &b| a.max(b.abs())).max(1e-6);
+            // Global scale keeps per-block UE4M3 scales centered in [0..448]
+            let global_scale = global_amax / (6.0 * 448.0);
+            let mut packed = vec![0u8; rows * (k / 2)];
+            let mut sc = vec![0u8; CudaRuntime::nvfp4_swizzled_scale_len(rows, k)];
+            for r in 0..rows {
+                for kb in 0..k_blocks {
+                    let base = r * k + kb * 16;
+                    let amax = vals[base..base + 16].iter().fold(0.0_f32, |a, &b| a.max(b.abs()));
+                    let raw_block_sc = (amax / (6.0 * global_scale)).max(1e-6);
+                    let (ue4m3_code, recon_sc) = f32_to_ue4m3(raw_block_sc);
+                    sc[CudaRuntime::nvfp4_swizzle_offset(r, kb, k_blocks)] = ue4m3_code;
+                    let eff_scale = (recon_sc * global_scale).max(1e-12);
+                    let inv = 1.0 / eff_scale;
+                    for j in (0..16).step_by(2) {
+                        let lo = f32_to_e2m1(vals[base + j] * inv);
+                        let hi = f32_to_e2m1(vals[base + j + 1] * inv);
+                        packed[(base + j) / 2] = (hi << 4) | (lo & 0x0F);
+                    }
+                }
+            }
+            (packed, sc, global_scale)
+        };
+
+        let x_f32: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.017).sin() * 1.2).collect();
+        let w_f32: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.009).cos() * 0.05).collect();
+
+        let (x_q, x_sc, x_gsc) = quantize_nvfp4(&x_f32, m);
+        let (w_q, w_sc, w_gsc) = quantize_nvfp4(&w_f32, n);
+        let alpha = x_gsc * w_gsc;
+
+        let d_xq = rt.stream().clone_htod(&x_q).unwrap();
+        let d_xsc = rt.stream().clone_htod(&x_sc).unwrap();
+        let d_wq = rt.stream().clone_htod(&w_q).unwrap();
+        let d_wsc = rt.stream().clone_htod(&w_sc).unwrap();
+        let mut d_out_nv4 = rt.stream().alloc_zeros::<half::bf16>(m * n).unwrap();
+
+        let d_xbf = rt.stream().clone_htod(&x_f32.iter().map(|&v| half::bf16::from_f32(v)).collect::<Vec<_>>()).unwrap();
+        let d_wbf = rt.stream().clone_htod(&w_f32.iter().map(|&v| half::bf16::from_f32(v)).collect::<Vec<_>>()).unwrap();
+        let mut d_out_bf = rt.stream().alloc_zeros::<half::bf16>(m * n).unwrap();
+
+        rt.linear_bf16(&d_xbf, &d_wbf, None, &mut d_out_bf, m, k, n).unwrap();
+        rt.linear_nvfp4_vec16(&d_xq, &d_xsc, &d_wq, &d_wsc, alpha, None, &mut d_out_nv4, m, k, n).unwrap();
+        rt.synchronize().unwrap();
+
+        let h_bf: Vec<f32> = rt.stream().clone_dtoh(&d_out_bf).unwrap().into_iter().map(|v| v.to_f32()).collect();
+        let h_nv4: Vec<f32> = rt.stream().clone_dtoh(&d_out_nv4).unwrap().into_iter().map(|v| v.to_f32()).collect();
+        let sig: f64 = h_bf.iter().map(|&v| (v as f64).powi(2)).sum();
+        let noise: f64 = h_bf.iter().zip(&h_nv4).map(|(&a, &b)| ((a - b) as f64).powi(2)).sum();
+        let snr = 10.0 * (sig / (noise + 1e-12)).log10();
+
+        // Graph speed comparison (128x GEMM: BF16 vs NVFP4!)
+        let mut pool = CudaGraphPool::default();
+        let k_bf = GraphBucketKey { prefix_bucket: 10, action_horizon: m, ode_steps: 1 };
+        let k_nv4 = GraphBucketKey { prefix_bucket: 11, action_horizon: m, ode_steps: 1 };
+        pool.capture(k_bf, rt.stream(), |_| {
+            for _ in 0..128 {
+                rt.linear_bf16(&d_xbf, &d_wbf, None, &mut d_out_bf, m, k, n)?;
+            }
+            Ok(())
+        }).unwrap();
+        pool.capture(k_nv4, rt.stream(), |_| {
+            for _ in 0..128 {
+                rt.linear_nvfp4_vec16(&d_xq, &d_xsc, &d_wq, &d_wsc, alpha, None, &mut d_out_nv4, m, k, n)?;
+            }
+            Ok(())
+        }).unwrap();
+        let bench = |k: GraphBucketKey| {
+            for _ in 0..5 { pool.launch(&k).unwrap(); }
+            rt.synchronize().unwrap();
+            let mut ts = Vec::new();
+            for _ in 0..20 {
+                let t0 = std::time::Instant::now();
+                pool.launch(&k).unwrap();
+                rt.synchronize().unwrap();
+                ts.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            ts[10]
+        };
+        let bf_ms = bench(k_bf);
+        let nv4_ms = bench(k_nv4);
+        println!(
+            "[ert-tensor Blackwell NVFP4 VEC16_UE4M3 128x [{m},{k}]x[{n},{k}]^T] SNR={snr:.2} dB | BF16={bf_ms:.2} ms | NVFP4={nv4_ms:.2} ms ({:.2}x speedup!)",
+            bf_ms / nv4_ms
+        );
+        assert!(snr >= 14.0, "NVFP4 SNR unexpectedly low: {snr:.2} dB");
     }
 }

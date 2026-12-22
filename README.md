@@ -66,16 +66,16 @@ cargo run -p ert-cli -- plan
 cargo run -p ert-cli -- soak 200
 
 # Or pull the prebuilt multi-arch container from GHCR (amd64 & arm64)
-docker run --rm ghcr.io/wikieden/embodiedrt:0.1.0 demo
-docker run --rm ghcr.io/wikieden/embodiedrt:0.1.0 audit
+docker run --rm ghcr.io/wikieden/embodiedrt:0.2.0 demo
+docker run --rm ghcr.io/wikieden/embodiedrt:0.2.0 audit
 ```
 
 ### Docker on Jetson Thor (ARM64, CUDA 13.2)
 
-On Jetson Thor (Linux ARM64), use a CUDA 13.2-compatible JetPack/driver and configure Docker with the NVIDIA Container Runtime. Use `0.1.0-thor-cuda13.2` for Thor. The `0.1.0` tag above is CPU-only (amd64/arm64), and `0.1.0-cuda13.2` is x86-64 only.
+On Jetson Thor (Linux ARM64), use a CUDA 13.2-compatible JetPack/driver and configure Docker with the NVIDIA Container Runtime. Use `0.2.0-thor-cuda13.2` for Thor. The `0.2.0` tag above is CPU-only (amd64/arm64), and `0.2.0-cuda13.2` is x86-64 only.
 
 ```bash
-img=ghcr.io/wikieden/embodiedrt:0.1.0-thor-cuda13.2
+img=ghcr.io/wikieden/embodiedrt:0.2.0-thor-cuda13.2
 docker pull "$img"
 docker run --rm --network none --runtime=nvidia \
   -e NVIDIA_VISIBLE_DEVICES=all -e NVIDIA_DRIVER_CAPABILITIES=compute,utility \
@@ -101,19 +101,20 @@ Measured on **NVIDIA Jetson Thor** (`aarch64`, CUDA `13.2`, 120W) with **real op
 
 `Perf / Watt (Hz/W)` = `(1000 / p50_ms) / VIN_W` (control-loop Hz per Watt of total board power; higher is better).
 
-| Engine & Model | Precision | CPU Avg (1-Core Peak) | GPU Util | Unified RAM Δ | `VDD_GPU` | Total `VIN` | Energy / Infer | **Perf / Watt (`Hz/W`)** |
+| Engine & Model | Precision | CPU Avg (1-Core Peak) | GPU Util | Unified RAM Δ (`v0.2` Streaming) | `VDD_GPU` | Total `VIN` | Energy / Infer | **Perf / Watt (`Hz/W`)** |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| **EmbodiedRT SmolVLA 16L** | `FP8-Mixed` | `4.9%` (`93%`) | `94.0%` | `+1,402 MB` | **`13.9 W`** | **`41.1 W`** | **`524 mJ`** (`-33%`) | **`1.91 Hz/W`** (**1.48×**) |
+| **EmbodiedRT SmolVLA 16L** | `FP8-Mixed` | `2.5%` (`56%`) | `56.4%` | **`+518 MB`** (`-2.7×`) | **`15.4 W`** | **`41.6 W`** | **`530 mJ`** (`-32%`) | **`1.89 Hz/W`** (**1.47×**) |
 | **TensorRT 10.16.2 SmolVLA 16L** | `FP16` | `1.4%` (`53%`) | `95.7%` | `+225 MB` | `24.4 W` | `61.0 W` | `778 mJ` | `1.29 Hz/W` |
-| **EmbodiedRT GR00T N1.7 32L** | `FP8-E4M3` | `5.4%` (`100%`) | `53.3%` | `+7,015 MB` \* | **`11.1 W`** | **`44.0 W`** | **`1,115 mJ`** (`-46%`) | **`0.90 Hz/W`** (**1.88×**) |
+| **EmbodiedRT GR00T N1.7 32L** | `FP8-E4M3` | `4.8%` (`100%`) | `49.7%` | **`+477 MB`** (`-14.7×`, `2.6×` < TRT) | **`10.6 W`** | **`39.3 W`** | **`996 mJ`** (`-52%`) | **`1.00 Hz/W`** (**2.08×**) |
 | **TensorRT 10.16.2 GR00T N1.7 32L** | `FP16` | `2.7%` (`100%`) | `86.4%` | `+1,243 MB` | `28.1 W` | `70.2 W` | `2,066 mJ` | `0.48 Hz/W` |
-| **EmbodiedRT π0.5 18L** | `BF16` | `3.6%` (`100%`) | `70.0%` | `+2,241 MB` | **`14.1 W`** | **`47.0 W`** | **`1,884 mJ`** (`-37%`) | **`0.53 Hz/W`** (**1.56×**) |
+| **EmbodiedRT π0.5 18L** | `BF16` | `4.3%` (`100%`) | `61.0%` | **`+662 MB`** (`-3.4×`) | **`14.0 W`** | **`48.7 W`** | **`1,952 mJ`** (`-34%`) | **`0.51 Hz/W`** (**1.50×**) |
 | **TensorRT 10.16.2 π0.5 18L** | `FP16` | `1.3%` (`46%`) | `89.4%` | `+235 MB` | `21.3 W` | `52.7 W` | `2,969 mJ` | `0.34 Hz/W` |
 | **PyTorch 2.11 π0.5 18L** | `BF16` Eager | `10.0%` (`100%`) | **`3.3%`** | `+2,787 MB` | `6.6 W` | `29.4 W` | `1,808 mJ` (starved) | `0.55 Hz/W` (misses 20 Hz) |
-| **EmbodiedRT Cosmos-Policy 28L** | `FP8-Mixed` | `3.6%` (`100%`) | `82.7%` | `+4,002 MB` | `18.2 W` | `59.4 W` | `3,236 mJ` | **`0.31 Hz/W`** |
-| **EmbodiedRT Motubrain 2.0 Nano 26L** | `MXFP8-VEC32` | `3.2%` (`100%`) | `86.4%` | `+16,073 MB` \* | `19.0 W` | `62.9 W` | `4,595 mJ` | **`0.22 Hz/W`** |
+| **EmbodiedRT Cosmos-Policy 28L** | `FP8-Mixed` | `4.0%` (`100%`) | `85.9%` | **`+471 MB`** (`-8.5×`) | `17.2 W` | `55.3 W` | `3,012 mJ` | **`0.33 Hz/W`** |
+| **EmbodiedRT Motubrain 2.0 Nano 26L** | `MXFP8-Mix` | `3.7%` (`100%`) | `88.1%` | **`+511 MB`** (`-31.5×`) | `18.9 W` | `64.4 W` | `4,911 mJ` | **`0.20 Hz/W`** |
 
-> \* Multi-stream `.safetensors` checkpoints (`GR00T N1.7` 6.5 GB dual-shard, `Motubrain 2.0 Nano` 16.68 GB 3-stream) currently retain host buffers in unified RAM until archive drop; streaming per-tensor upload (planned for `v0.2`) cuts steady-state RAM Δ by 3–5×.
+> - **`v0.2.0` Streaming `SafetensorsArchive`**: Cuts steady-state Unified RAM Δ by **2.7×–31.5×** across all 5 checkpoints (`GR00T N1.7` `+477 MB` is **2.6× smaller than TensorRT** and hits **`1.00 Hz/W`**, **2.08×** TensorRT's `0.48 Hz/W`; `Motubrain 2.0 Nano` drops from `+16,073 MB` → `+511 MB`).
+> - **`v0.2.0` Native Blackwell 4-Bit `NVFP4` (`VEC16_UE4M3`)**: Verified on `thor57` `cublasLt` (`CUDA_R_4F_E2M1`), delivering **`2.25×` speedup** over `BF16` (`1.00 ms` vs `2.25 ms` across 128 GEMMs).
 > - **`torch.compile`** crashes on Jetson Thor Blackwell `sm_110a` across all 5 models (`ptxas-blackwell` / `InductorError`).
 #### EmbodiedRT Async RTC vs. Hugging Face LeRobot Async (`PolicyServer ↔ RobotClient`, `thor57`)
 
@@ -129,18 +130,19 @@ Measured on **NVIDIA Jetson Thor** (`aarch64`, CUDA `13.2`, 120W) with **real op
 > - **Co-located 50 Hz Soak**: P0 `SmolVLA` running alongside `44,209` concurrent P2 GPU GEMMs sustains **`+1.6%` p99 jitter** (`14.34 → 14.57 ms`), `0` dropped frames, `0` runtime allocations; `ACT` edge fallback runs in **`0.41 ms` (`2440 Hz`)**.
 > - Full CPU/GPU/Unified-RAM/power telemetry, GRPO/PPO RL gate results, bottleneck analysis, and reproduction scripts are in [benchmarks/README.md](benchmarks/README.md).
 
-## Status (v0.1.0 — Phase 0 → Phase 3 Complete)
+## Status (`v0.2.0` — Phase 0 → Phase 3 + Streaming RAM & Blackwell `NVFP4`)
 
-- **Phase 0–1 (Done)**: Pure-Rust zero-dependency workspace, `CubeCL` Metal + `cudarc` NVRTC CUDA backends, `CudaGraphPool`, and real-weight `SmolVLA`, `GR00T N1.7-3B`, `π0.5` + GIL-free `ert-py`.
-- **Phase 2 (Done)**: Native Blackwell `cublasLt` FP8, optional `ert-trt-sys` (TensorRT 10 + DLA), `ert-bus` zero-copy SHM ring, GRPO/PPO RL KL gate (`ert-parity`), and real-weight P1 WAMs (`Cosmos-Policy-2B`, `Motubrain 2.0 Nano`, plus `GR00T 2` Day-1 reserve).
-- **Phase 3 (Done)**: Native Blackwell group-32 `MXFP8` (`VEC32_UE8M0`), AR VLA (`OpenVLA-OFT`, `π0-FAST`), `ACT` Edge Fallback (`0.41 ms`), `DreamZero`, co-located 50 Hz Thor soak (`+1.6%` p99 jitter), live `tegrastats` power/telemetry benchmarks, and `v0.1.0` release suite (`benchmarks/`, `docker/`, `examples/`, CI).
+- **Phase 0–3 (`v0.1.0`, Done)**: Pure-Rust zero-dependency workspace, `CubeCL` Metal + `cudarc` NVRTC CUDA backends, `CudaGraphPool`, native Blackwell `FP8` & group-32 `MXFP8`, optional `ert-trt-sys` (TensorRT 10 + DLA), `ert-bus` zero-copy SHM ring, GRPO/PPO RL KL gate, real-weight `SmolVLA`, `GR00T N1.7-3B`, `π0.5`, `Cosmos-Policy-2B`, `Motubrain 2.0 Nano`, AR VLA (`OpenVLA-OFT`, `π0-FAST`), `ACT` fallback (`0.41 ms`), `DreamZero`, and co-located 50 Hz Thor soak (`+1.6%` p99 jitter).
+- **`v0.2.0` (Done)**:
+  - **Streaming `SafetensorsArchive` (`ert-paradigms`)**: Zero-dependency streaming header parser + per-tensor seek/read cuts steady-state Unified RAM Δ by **2.7×–31.5×** (`GR00T N1.7` `+477 MB`, `2.6×` smaller than TensorRT, `2.08× Perf/W`; `Motubrain 2.0 Nano` `+16.1 GB → +511 MB`).
+  - **Native Blackwell 4-Bit `NVFP4` (`ert-tensor`)**: Hardware `CUDA_R_4F_E2M1` + `VEC16_UE4M3` swizzled block-scaled GEMM verified on `thor57` at **`2.25×`** faster than `BF16`.
+  - **Boundary-Protected `MXFP8-Mixed` (`Motubrain 2.0 Nano`)**: Protects first/last 2 MoT Action Expert blocks in `BF16` (`76.26 ms`, `Cos 0.9992`, `SNR 28.01 dB`).
 
-## Future Roadmap (Post-v0.1.0)
+## Future Roadmap (Post-v0.2.0)
 
-- **`v0.2` · Blackwell 4-Bit `NVFP4`, Streaming Memory Reduction & `MXFP8` Auto-Tuning**
-  - **Blackwell `NVFP4` (`VEC16_UE4M3`)**: Halve LPDDR5X weight bandwidth on `B=1` memory-bound DiT models (targeting `GR00T N1.7-3B < 18 ms`, `Cosmos-Policy-2B < 35 ms`) while preserving `SNR ≥ 30 dB`.
-  - **Streaming Weight Upload (3–5× Lower Unified RAM)**: Stream individual tensor shards directly to GPU and drop host buffers / page cache immediately after upload so multi-stream checkpoints (`GR00T N1.7`, `Motubrain 2.0 Nano`) match TensorRT's steady-state RAM footprint.
-  - **Mixed `MXFP8` + Boundary-Layer `BF16` Auto-Tuner**: Automated per-layer `MXFP8` sensitivity search to bring `π0.5` (`< 30 ms`) and `Motubrain 2.0 Nano` (`< 55 ms`) cleanly above the `SNR ≥ 30 dB` parity gate.
+- **`v0.2.x` · Full-Model `NVFP4` Quantized Adapters & Automated `MXFP8` Sensitivity Tuner**
+  - Wire `linear_nvfp4_vec16` end-to-end into `GR00T N1.7-3B` (target `< 18 ms`) and `Cosmos-Policy-2B` (target `< 35 ms`) with `SNR ≥ 30 dB` boundary-layer protection.
+  - Automated per-layer `MXFP8`/`NVFP4` sensitivity search for `π0.5` and `Motubrain 2.0 Nano`.
 - **`v0.3` · `GR00T 2` Day-1 Real Weights, Live Zenoh/NITROS Bridge & Real-Robot Demos**
   - **NVIDIA `GR00T 2` Day-1 Support**: Bind official `GR00T 2` checkpoints on release day using the pre-built `Groot2Adapter` and publish Thor real-weight parity & latency benchmarks.
   - **Live Robot Transport & Hardware Demos**: End-to-end `zenoh` SHM + Isaac ROS NITROS zero-copy camera/joint-state integration and real-robot examples (LeRobot SO-100/101, ALOHA, Astribot S1, Unitree G1).

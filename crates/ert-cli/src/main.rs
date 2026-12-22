@@ -12,7 +12,10 @@ fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_else(|| "demo".to_string());
     match cmd.as_str() {
         "demo" => {
-            println!("=== EmbodiedRT v0.1 (Pure Rust) · End-to-End Mini Closed-Loop Demo ===");
+            println!(
+                "=== EmbodiedRT v{} (Pure Rust) · End-to-End Mini Closed-Loop Demo ===",
+                env!("CARGO_PKG_VERSION")
+            );
             let mut runner = FlowActionExpertRunner::new(16, 4);
             let pixels = [120_u8, 135, 140, 128, 150, 160];
             let (ref_chunk, hit1) = runner.infer_chunk("pick_red_cup", &pixels, 0.0);

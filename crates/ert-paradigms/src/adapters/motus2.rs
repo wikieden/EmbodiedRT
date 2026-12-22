@@ -329,13 +329,18 @@ pub mod cuda_real {
             let mut layers = Vec::with_capacity(LAYERS);
             for l in 0..LAYERS {
                 // streams.0 = Video, streams.1 = Action Expert (all 26 blocks), streams.2 = Text.
-                // Follow official GensPI/Motubrain2.0-Nano-Base manifest.json: only `streams.1.up`
-                // ([13824, 2560], largest GEMM) is quantized to FP8 while `qkv`/`projection`/`down` stay BF16.
+                // Protect first 2 and last 2 boundary blocks in BF16; middle 22 blocks use Blackwell MXFP8-VEC32 / FP8.
                 let p = format!("blocks.{l}.streams.1");
+                let is_boundary = l < 2 || l + 2 >= LAYERS;
+                let up_w = if is_boundary && (use_mxfp8 || use_fp8) {
+                    MotUpWeight::Bf16(up_bf16(&format!("{p}.up.weight"))?)
+                } else {
+                    up_gate_up(&format!("{p}.up.weight"))?
+                };
                 layers.push(MotActionLayer {
                     qkv_w: LinearWeight::Bf16(up_bf16(&format!("{p}.qkv.weight"))?),
                     proj_w: up_bf16(&format!("{p}.projection.weight"))?,
-                    up_w: up_gate_up(&format!("{p}.up.weight"))?,
+                    up_w,
                     down_w: up_bf16(&format!("{p}.down.weight"))?,
                 });
             }

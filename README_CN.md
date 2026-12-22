@@ -71,16 +71,16 @@ cargo run -p ert-cli -- plan
 cargo run -p ert-cli -- soak 200
 
 # 或直接从 GHCR 拉取预构建多架构镜像（amd64 & arm64）
-docker run --rm ghcr.io/wikieden/embodiedrt:0.1.0 demo
-docker run --rm ghcr.io/wikieden/embodiedrt:0.1.0 audit
+docker run --rm ghcr.io/wikieden/embodiedrt:0.2.0 demo
+docker run --rm ghcr.io/wikieden/embodiedrt:0.2.0 audit
 ```
 
 ### Jetson Thor 容器（ARM64，CUDA 13.2）
 
-在 Jetson Thor（Linux ARM64）上，使用兼容 CUDA 13.2 的 JetPack / 驱动，并在 Docker 中配置 NVIDIA 容器运行时。Thor 专用标签是 `0.1.0-thor-cuda13.2`。上面的 `0.1.0` 仅用于 CPU（amd64/arm64），`0.1.0-cuda13.2` 仅支持 x86-64。
+在 Jetson Thor（Linux ARM64）上，使用兼容 CUDA 13.2 的 JetPack / 驱动，并在 Docker 中配置 NVIDIA 容器运行时。Thor 专用标签是 `0.2.0-thor-cuda13.2`。上面的 `0.2.0` 仅用于 CPU（amd64/arm64），`0.2.0-cuda13.2` 仅支持 x86-64。
 
 ```bash
-img=ghcr.io/wikieden/embodiedrt:0.1.0-thor-cuda13.2
+img=ghcr.io/wikieden/embodiedrt:0.2.0-thor-cuda13.2
 docker pull "$img"
 docker run --rm --network none --runtime=nvidia \
   -e NVIDIA_VISIBLE_DEVICES=all -e NVIDIA_DRIVER_CAPABILITIES=compute,utility \
@@ -110,19 +110,20 @@ docker run --rm --network none --runtime=nvidia \
 
 **性能功耗比 `Perf / Watt (Hz/W)`** = `(1000 / p50_ms) / 整板功耗 VIN(W)`（每瓦支撑的控制频率，越高越好）。
 
-| 引擎与模型 | 精度 | CPU 均值 (单核峰值) | GPU 利用率 | 统一内存 Δ | `VDD_GPU` | 整板 `VIN` | 单次能耗 | **性能功耗比 (`Hz/W`)** |
+| 引擎与模型 | 精度 | CPU 均值 (单核峰值) | GPU 利用率 | 统一内存 Δ (`v0.2` 流式加载) | `VDD_GPU` | 整板 `VIN` | 单次能耗 | **性能功耗比 (`Hz/W`)** |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| **EmbodiedRT SmolVLA 16L** | `FP8-Mixed` | `4.9%` (`93%`) | `94.0%` | `+1,402 MB` | **`13.9 W`** | **`41.1 W`** | **`524 mJ`** (`-33%`) | **`1.91 Hz/W`** (**1.48×**) |
+| **EmbodiedRT SmolVLA 16L** | `FP8-Mixed` | `2.5%` (`56%`) | `56.4%` | **`+518 MB`** (`-2.7×`) | **`15.4 W`** | **`41.6 W`** | **`530 mJ`** (`-32%`) | **`1.89 Hz/W`** (**1.47×**) |
 | **TensorRT 10.16.2 SmolVLA 16L** | `FP16` | `1.4%` (`53%`) | `95.7%` | `+225 MB` | `24.4 W` | `61.0 W` | `778 mJ` | `1.29 Hz/W` |
-| **EmbodiedRT GR00T N1.7 32L** | `FP8-E4M3` | `5.4%` (`100%`) | `53.3%` | `+7,015 MB` \* | **`11.1 W`** | **`44.0 W`** | **`1,115 mJ`** (`-46%`) | **`0.90 Hz/W`** (**1.88×**) |
+| **EmbodiedRT GR00T N1.7 32L** | `FP8-E4M3` | `4.8%` (`100%`) | `49.7%` | **`+477 MB`** (`-14.7×`，比 TRT 小 `2.6×`) | **`10.6 W`** | **`39.3 W`** | **`996 mJ`** (`-52%`) | **`1.00 Hz/W`** (**2.08×**) |
 | **TensorRT 10.16.2 GR00T N1.7 32L** | `FP16` | `2.7%` (`100%`) | `86.4%` | `+1,243 MB` | `28.1 W` | `70.2 W` | `2,066 mJ` | `0.48 Hz/W` |
-| **EmbodiedRT π0.5 18L** | `BF16` | `3.6%` (`100%`) | `70.0%` | `+2,241 MB` | **`14.1 W`** | **`47.0 W`** | **`1,884 mJ`** (`-37%`) | **`0.53 Hz/W`** (**1.56×**) |
+| **EmbodiedRT π0.5 18L** | `BF16` | `4.3%` (`100%`) | `61.0%` | **`+662 MB`** (`-3.4×`) | **`14.0 W`** | **`48.7 W`** | **`1,952 mJ`** (`-34%`) | **`0.51 Hz/W`** (**1.50×**) |
 | **TensorRT 10.16.2 π0.5 18L** | `FP16` | `1.3%` (`46%`) | `89.4%` | `+235 MB` | `21.3 W` | `52.7 W` | `2,969 mJ` | `0.34 Hz/W` |
 | **PyTorch 2.11 π0.5 18L** | `BF16` Eager | `10.0%` (`100%`) | **`3.3%`** | `+2,787 MB` | `6.6 W` | `29.4 W` | `1,808 mJ` (GPU 饥饿) | `0.55 Hz/W` (未达 20 Hz) |
-| **EmbodiedRT Cosmos-Policy 28L** | `FP8-Mixed` | `3.6%` (`100%`) | `82.7%` | `+4,002 MB` | `18.2 W` | `59.4 W` | `3,236 mJ` | **`0.31 Hz/W`** |
-| **EmbodiedRT Motubrain 2.0 Nano 26L** | `MXFP8-VEC32` | `3.2%` (`100%`) | `86.4%` | `+16,073 MB` \* | `19.0 W` | `62.9 W` | `4,595 mJ` | **`0.22 Hz/W`** |
+| **EmbodiedRT Cosmos-Policy 28L** | `FP8-Mixed` | `4.0%` (`100%`) | `85.9%` | **`+471 MB`** (`-8.5×`) | `17.2 W` | `55.3 W` | `3,012 mJ` | **`0.33 Hz/W`** |
+| **EmbodiedRT Motubrain 2.0 Nano 26L** | `MXFP8-Mix` | `3.7%` (`100%`) | `88.1%` | **`+511 MB`** (`-31.5×`) | `18.9 W` | `64.4 W` | `4,911 mJ` | **`0.20 Hz/W`** |
 
-> \* 多流 `.safetensors` 权重（`GR00T N1.7` 6.5 GB、`Motubrain 2.0 Nano` 16.68 GB）目前会先完整加载到统一内存，`v0.2` 的分片流式上传将把稳态内存占用降低 3–5×。
+> - **`v0.2.0` 流式 `SafetensorsArchive`**：5 个真实模型稳态统一内存 Δ 全部暴降 **2.7×–31.5×**（`GR00T N1.7` 仅 `+477 MB`，**比 TensorRT 还小 2.6×**，性能功耗比升至 **`1.00 Hz/W`**，领先 TensorRT **2.08×**；`Motubrain 2.0 Nano` 从 `+16,073 MB` 降至 `+511 MB`）。
+> - **`v0.2.0` 原生 Blackwell 4-Bit `NVFP4`（`VEC16_UE4M3`）**：已在 `thor57` `cublasLt`（`CUDA_R_4F_E2M1`）实测打通，128 次大矩阵 GEMM 较 `BF16` 提速 **`2.25×`**（`1.00 ms` vs `2.25 ms`）。
 > - `torch.compile` 在 Jetson Thor Blackwell `sm_110a` 上对 5 个模型均报错崩溃。
 ### 3. EmbodiedRT Async RTC vs. Hugging Face LeRobot Async（`PolicyServer ↔ RobotClient`，`thor57` 同机实测）
 
@@ -151,20 +152,21 @@ docker run --rm --network none --runtime=nvidia \
 
 ---
 
-## 当前状态（`v0.1.0` — Phase 0 → Phase 3 全部完成）
+## 当前状态（`v0.2.0` — Phase 0 → Phase 3 + 流式权重与 Blackwell `NVFP4`）
 
-- **Phase 0–1（已完成）**：纯 Rust 零依赖工作区、`CubeCL` Metal + `cudarc` NVRTC 后端、`CudaGraphPool`，以及 `SmolVLA`、`GR00T N1.7-3B`、`π0.5` 真权重跑通与无 GIL `ert-py`。
-- **Phase 2（已完成）**：Blackwell 原生 `cublasLt` FP8、可选 `ert-trt-sys`（TensorRT 10 + DLA）、`ert-bus` 零拷贝 SHM 环、GRPO/PPO RL KL 门禁，以及真权重 P1 WAM（`Cosmos-Policy-2B`、`Motubrain 2.0 Nano` 与 `GR00T 2` Day-1 预留）。
-- **Phase 3（已完成）**：Blackwell 原生 Group-32 `MXFP8`（`VEC32_UE8M0`）、AR VLA（`OpenVLA-OFT`、`π0-FAST`）、`ACT` 边缘兜底（`0.41 ms`）、`DreamZero`、Thor 50 Hz 多服务混部压测、硬件功耗实测与 `v0.1.0` 发布套件。
+- **Phase 0–3（`v0.1.0`，已完成）**：纯 Rust 零依赖工作区、`CubeCL` Metal + `cudarc` NVRTC 后端、`CudaGraphPool`、Blackwell 原生 `FP8` 与 Group-32 `MXFP8`、可选 `ert-trt-sys`（TensorRT 10 + DLA）、`ert-bus` 零拷贝 SHM 环、GRPO/PPO RL KL 门禁，以及真权重 `SmolVLA`、`GR00T N1.7-3B`、`π0.5`、`Cosmos-Policy-2B`、`Motubrain 2.0 Nano`、AR VLA（`OpenVLA-OFT`、`π0-FAST`）、`ACT` 边缘兜底（`0.41 ms`）、`DreamZero` 与 Thor 50 Hz 混部压测。
+- **`v0.2.0`（已完成）**：
+  - **流式 `SafetensorsArchive`（`ert-paradigms`）**：零依赖流式 Header 解析 + 按 tensor seek/read 直传，统一内存 Δ 降低 **2.7×–31.5×**（`GR00T N1.7` `+477 MB`，比 TensorRT 小 `2.6×`，性能功耗比达 `2.08×`；`Motubrain 2.0 Nano` `+16.1 GB → +511 MB`）。
+  - **原生 Blackwell 4-Bit `NVFP4`（`ert-tensor`）**：打通硬件 `CUDA_R_4F_E2M1` + `VEC16_UE4M3` 128×4 swizzled 块缩放 GEMM，`thor57` 实测较 `BF16` 快 **`2.25×`**。
+  - **边界层保护 `MXFP8-Mixed`（`Motubrain 2.0 Nano`）**：首尾各 2 个 MoT Action Expert 块保 `BF16`（`76.26 ms`，`Cos 0.9992`，`SNR 28.01 dB`）。
 
 ---
 
-## 后续演进计划（Post-v0.1.0）
+## 后续演进计划（Post-v0.2.0）
 
-- **`v0.2` · Blackwell 4-Bit `NVFP4`、流式内存瘦身与 `MXFP8` 自动调优**
-  - **Blackwell `NVFP4` (`VEC16_UE4M3`)**：将 `B=1` 访存受限的 DiT 模型显存流量再减半（目标 `GR00T N1.7-3B < 18 ms`、`Cosmos-Policy-2B < 35 ms`），同时守住 `SNR ≥ 30 dB`。
-  - **分片流式上传（统一内存降 3–5×）**：逐 tensor 流式上传 GPU 并立即释放宿主页缓存，使多流模型稳态内存对齐 TensorRT。
-  - **混合 `MXFP8` + 边界层 `BF16` 自动调优器**：自动化逐层敏感度搜索，推动 `π0.5`（`< 30 ms`）与 `Motubrain 2.0 Nano`（`< 55 ms`）稳过 `SNR ≥ 30 dB` 门禁。
+- **`v0.2.x` · 全模型 `NVFP4` 量化适配器与自动化 `MXFP8` 敏感度调优**
+  - 将 `linear_nvfp4_vec16` 端到端接入 `GR00T N1.7-3B`（目标 `< 18 ms`）与 `Cosmos-Policy-2B`（目标 `< 35 ms`），并结合边界层 `BF16` 保护守住 `SNR ≥ 30 dB`。
+  - 自动化逐层 `MXFP8`/`NVFP4` 敏感度搜索，进一步优化 `π0.5` 与 `Motubrain 2.0 Nano`。
 - **`v0.3` · `GR00T 2` Day-1 真权重、真机 Zenoh/NITROS 闭环与硬件示例**
   - **NVIDIA `GR00T 2` Day-1 接入**：官方权重开源当天直接通过 `Groot2Adapter` 绑定并发布 Thor 真机性能与精度报告。
   - **真机通信与硬件示例**：端到端 `zenoh` SHM + Isaac ROS NITROS 零拷贝相机/关节接入，提供 LeRobot SO-100/101、ALOHA、Astribot S1、Unitree G1 真机闭环示例。

@@ -159,56 +159,332 @@ impl LinearWeight {
     }
 }
 
-/// Owned `.safetensors` archive buffer (can be loaded from disk or in-memory bytes).
+#[derive(Debug, Clone)]
+struct TensorEntry {
+    dtype: StDtype,
+    shape: Vec<usize>,
+    start: usize,
+    end: usize,
+}
+
+enum ArchiveSource {
+    File {
+        file: std::sync::Mutex<std::fs::File>,
+        data_base: u64,
+    },
+    Memory {
+        bytes: Vec<u8>,
+        data_base: usize,
+    },
+}
+
+/// Streaming `.safetensors` archive: `from_file` reads ONLY the JSON header (~64 KB)
+/// and streams individual tensors on demand without loading multi-GB checkpoints into host RAM.
 pub struct SafetensorsArchive {
-    bytes: Vec<u8>,
+    source: ArchiveSource,
+    entries: std::collections::HashMap<String, TensorEntry>,
+}
+
+fn parse_safetensors_header_json(json: &str) -> Result<std::collections::HashMap<String, TensorEntry>, WeightError> {
+    let b = json.as_bytes();
+    let n = b.len();
+    let mut i = 0usize;
+
+    let skip_ws = |idx: &mut usize| {
+        while *idx < n && b[*idx].is_ascii_whitespace() {
+            *idx += 1;
+        }
+    };
+    let parse_str = |idx: &mut usize| -> Result<String, WeightError> {
+        skip_ws(idx);
+        if *idx >= n || b[*idx] != b'"' {
+            return Err(WeightError::Parse(format!("expected '\"' at byte {}", *idx)));
+        }
+        *idx += 1;
+        let mut out = String::new();
+        while *idx < n {
+            let c = b[*idx];
+            *idx += 1;
+            if c == b'"' {
+                return Ok(out);
+            }
+            if c == b'\\' {
+                if *idx >= n {
+                    return Err(WeightError::Parse("truncated escape in header".into()));
+                }
+                let esc = b[*idx];
+                *idx += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    _ => out.push(esc as char),
+                }
+            } else {
+                out.push(c as char);
+            }
+        }
+        Err(WeightError::Parse("unterminated string in safetensors header".into()))
+    };
+    let skip_value = |idx: &mut usize| -> Result<(), WeightError> {
+        skip_ws(idx);
+        let mut depth = 0i32;
+        let mut in_str = false;
+        while *idx < n {
+            let c = b[*idx];
+            if in_str {
+                if c == b'\\' {
+                    *idx += 2;
+                    continue;
+                }
+                if c == b'"' {
+                    in_str = false;
+                }
+                *idx += 1;
+                continue;
+            }
+            match c {
+                b'"' => {
+                    in_str = true;
+                    *idx += 1;
+                }
+                b'{' | b'[' => {
+                    depth += 1;
+                    *idx += 1;
+                }
+                b'}' | b']' => {
+                    if depth == 0 {
+                        return Ok(());
+                    }
+                    depth -= 1;
+                    *idx += 1;
+                    if depth == 0 {
+                        return Ok(());
+                    }
+                }
+                b',' if depth == 0 => return Ok(()),
+                _ => *idx += 1,
+            }
+        }
+        Ok(())
+    };
+    let parse_usize_array = |idx: &mut usize| -> Result<Vec<usize>, WeightError> {
+        skip_ws(idx);
+        if *idx >= n || b[*idx] != b'[' {
+            return Err(WeightError::Parse("expected '['".into()));
+        }
+        *idx += 1;
+        let mut vals = Vec::new();
+        loop {
+            skip_ws(idx);
+            if *idx < n && b[*idx] == b']' {
+                *idx += 1;
+                break;
+            }
+            let start = *idx;
+            while *idx < n && b[*idx].is_ascii_digit() {
+                *idx += 1;
+            }
+            let v: usize = json[start..*idx]
+                .parse()
+                .map_err(|_| WeightError::Parse("invalid integer in header array".into()))?;
+            vals.push(v);
+            skip_ws(idx);
+            if *idx < n && b[*idx] == b',' {
+                *idx += 1;
+            }
+        }
+        Ok(vals)
+    };
+
+    skip_ws(&mut i);
+    if i >= n || b[i] != b'{' {
+        return Err(WeightError::Parse("header must start with '{'".into()));
+    }
+    i += 1;
+    let mut entries = std::collections::HashMap::new();
+    loop {
+        skip_ws(&mut i);
+        if i >= n || b[i] == b'}' {
+            break;
+        }
+        let key = parse_str(&mut i)?;
+        skip_ws(&mut i);
+        if i >= n || b[i] != b':' {
+            return Err(WeightError::Parse("expected ':' after key".into()));
+        }
+        i += 1;
+        if key == "__metadata__" {
+            skip_value(&mut i)?;
+        } else {
+            skip_ws(&mut i);
+            if i >= n || b[i] != b'{' {
+                return Err(WeightError::Parse("expected tensor object '{'".into()));
+            }
+            i += 1;
+            let mut dtype = None;
+            let mut shape = Vec::new();
+            let mut offsets = (0usize, 0usize);
+            loop {
+                skip_ws(&mut i);
+                if i >= n || b[i] == b'}' {
+                    i += 1;
+                    break;
+                }
+                let field = parse_str(&mut i)?;
+                skip_ws(&mut i);
+                if i < n && b[i] == b':' {
+                    i += 1;
+                }
+                match field.as_str() {
+                    "dtype" => {
+                        let d = parse_str(&mut i)?;
+                        dtype = Some(match d.as_str() {
+                            "F32" => StDtype::F32,
+                            "BF16" => StDtype::BF16,
+                            "F16" => StDtype::F16,
+                            "F64" => StDtype::F64,
+                            "I64" => StDtype::I64,
+                            "I32" => StDtype::I32,
+                            "U8" => StDtype::U8,
+                            "F8_E4M3" => StDtype::F8_E4M3,
+                            other => return Err(WeightError::UnsupportedDtype(other.to_string())),
+                        });
+                    }
+                    "shape" => shape = parse_usize_array(&mut i)?,
+                    "data_offsets" => {
+                        let arr = parse_usize_array(&mut i)?;
+                        if arr.len() != 2 {
+                            return Err(WeightError::Parse("data_offsets must have 2 elements".into()));
+                        }
+                        offsets = (arr[0], arr[1]);
+                    }
+                    _ => skip_value(&mut i)?,
+                }
+                skip_ws(&mut i);
+                if i < n && b[i] == b',' {
+                    i += 1;
+                }
+            }
+            entries.insert(
+                key,
+                TensorEntry {
+                    dtype: dtype.ok_or_else(|| WeightError::Parse("missing dtype".into()))?,
+                    shape,
+                    start: offsets.0,
+                    end: offsets.1,
+                },
+            );
+        }
+        skip_ws(&mut i);
+        if i < n && b[i] == b',' {
+            i += 1;
+        }
+    }
+    Ok(entries)
 }
 
 impl SafetensorsArchive {
+    /// Opens a `.safetensors` file by reading ONLY its header metadata (~64 KB, zero full-file RAM copy).
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, WeightError> {
-        let bytes = std::fs::read(path.as_ref()).map_err(|e| WeightError::Io(e.to_string()))?;
-        // Validate header immediately at startup.
-        SafeTensors::deserialize(&bytes).map_err(|e| WeightError::Parse(e.to_string()))?;
-        Ok(Self { bytes })
+        use std::io::Read;
+        let mut file = std::fs::File::open(path.as_ref()).map_err(|e| WeightError::Io(e.to_string()))?;
+        let mut len_buf = [0u8; 8];
+        file.read_exact(&mut len_buf).map_err(|e| WeightError::Io(e.to_string()))?;
+        let header_len = u64::from_le_bytes(len_buf) as usize;
+        if header_len > 256 * 1024 * 1024 {
+            return Err(WeightError::Parse(format!("safetensors header too large: {header_len} bytes")));
+        }
+        let mut hdr_buf = vec![0u8; header_len];
+        file.read_exact(&mut hdr_buf).map_err(|e| WeightError::Io(e.to_string()))?;
+        let hdr_str = std::str::from_utf8(&hdr_buf).map_err(|e| WeightError::Parse(e.to_string()))?;
+        let entries = parse_safetensors_header_json(hdr_str)?;
+        Ok(Self {
+            source: ArchiveSource::File {
+                file: std::sync::Mutex::new(file),
+                data_base: (8 + header_len) as u64,
+            },
+            entries,
+        })
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, WeightError> {
-        SafeTensors::deserialize(&bytes).map_err(|e| WeightError::Parse(e.to_string()))?;
-        Ok(Self { bytes })
+        let (header_len, meta) =
+            SafeTensors::read_metadata(&bytes).map_err(|e| WeightError::Parse(e.to_string()))?;
+        let mut entries = std::collections::HashMap::new();
+        for (name, info) in meta.tensors() {
+            entries.insert(
+                name,
+                TensorEntry {
+                    dtype: info.dtype,
+                    shape: info.shape.clone(),
+                    start: info.data_offsets.0,
+                    end: info.data_offsets.1,
+                },
+            );
+        }
+        Ok(Self {
+            source: ArchiveSource::Memory {
+                bytes,
+                data_base: 8 + header_len,
+            },
+            entries,
+        })
+    }
+
+    fn read_raw_tensor(&self, entry: &TensorEntry) -> Result<Vec<u8>, WeightError> {
+        let byte_len = entry.end.saturating_sub(entry.start);
+        match &self.source {
+            ArchiveSource::File { file, data_base } => {
+                use std::io::{Read, Seek, SeekFrom};
+                let mut f = file.lock().map_err(|_| WeightError::Io("file lock poisoned".into()))?;
+                f.seek(SeekFrom::Start(*data_base + entry.start as u64))
+                    .map_err(|e| WeightError::Io(e.to_string()))?;
+                let mut buf = vec![0u8; byte_len];
+                f.read_exact(&mut buf).map_err(|e| WeightError::Io(e.to_string()))?;
+                Ok(buf)
+            }
+            ArchiveSource::Memory { bytes, data_base } => {
+                let s = *data_base + entry.start;
+                let e = *data_base + entry.end;
+                if e > bytes.len() {
+                    return Err(WeightError::Parse("tensor offset out of bounds".into()));
+                }
+                Ok(bytes[s..e].to_vec())
+            }
+        }
     }
 
     /// Lists all tensor metadata in the archive without decoding weights.
     pub fn list_tensors(&self) -> Result<Vec<TensorMeta>, WeightError> {
-        let st = SafeTensors::deserialize(&self.bytes).map_err(|e| WeightError::Parse(e.to_string()))?;
-        let mut out = Vec::new();
-        for (name, view) in st.tensors() {
-            let shape = view.shape().to_vec();
-            let num_elems = shape.iter().product();
-            out.push(TensorMeta {
-                name,
-                shape,
-                dtype: format!("{:?}", view.dtype()),
-                num_elems,
-            });
-        }
+        let mut out: Vec<TensorMeta> = self
+            .entries
+            .iter()
+            .map(|(name, e)| TensorMeta {
+                name: name.clone(),
+                shape: e.shape.clone(),
+                dtype: format!("{:?}", e.dtype),
+                num_elems: e.shape.iter().product(),
+            })
+            .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
     }
 
     pub fn contains(&self, name: &str) -> bool {
-        SafeTensors::deserialize(&self.bytes)
-            .map(|st| st.tensor(name).is_ok())
-            .unwrap_or(false)
+        self.entries.contains_key(name)
     }
 
-    /// Decodes a tensor (`F32`, `BF16`, or `F16`) into a pre-allocated `out` slice (zero alloc).
+    /// Decodes a tensor (`F32`, `BF16`, or `F16`) into a pre-allocated `out` slice via streaming I/O.
     pub fn load_f32_into(&self, name: &str, out: &mut [f32]) -> Result<Vec<usize>, WeightError> {
-        let st = SafeTensors::deserialize(&self.bytes).map_err(|e| WeightError::Parse(e.to_string()))?;
-        let view = st
-            .tensor(name)
-            .map_err(|_| WeightError::MissingTensor(name.to_string()))?;
-        let shape = view.shape().to_vec();
-        let num_elems: usize = shape.iter().product();
+        let entry = self
+            .entries
+            .get(name)
+            .ok_or_else(|| WeightError::MissingTensor(name.to_string()))?;
+        let num_elems: usize = entry.shape.iter().product();
         if out.len() != num_elems {
             return Err(WeightError::ShapeMismatch {
                 name: name.to_string(),
@@ -216,8 +492,8 @@ impl SafetensorsArchive {
                 actual: num_elems,
             });
         }
-        let raw = view.data();
-        match view.dtype() {
+        let raw = self.read_raw_tensor(entry)?;
+        match entry.dtype {
             StDtype::F32 => {
                 for (dst, chunk) in out.iter_mut().zip(raw.chunks_exact(4)) {
                     *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
@@ -235,19 +511,38 @@ impl SafetensorsArchive {
             }
             other => return Err(WeightError::UnsupportedDtype(format!("{other:?}"))),
         }
-        Ok(shape)
+        Ok(entry.shape.clone())
     }
 
     /// Convenience loader returning `(shape, Vec<f32>)`.
     pub fn load_f32(&self, name: &str) -> Result<(Vec<usize>, Vec<f32>), WeightError> {
-        let st = SafeTensors::deserialize(&self.bytes).map_err(|e| WeightError::Parse(e.to_string()))?;
-        let view = st
-            .tensor(name)
-            .map_err(|_| WeightError::MissingTensor(name.to_string()))?;
-        let num_elems: usize = view.shape().iter().product();
+        let entry = self
+            .entries
+            .get(name)
+            .ok_or_else(|| WeightError::MissingTensor(name.to_string()))?;
+        let num_elems: usize = entry.shape.iter().product();
         let mut buf = vec![0.0_f32; num_elems];
         let shape = self.load_f32_into(name, &mut buf)?;
         Ok((shape, buf))
+    }
+
+    /// Fast-path streaming BF16 loader (avoids intermediate `Vec<f32>` when on-disk dtype is already `BF16`).
+    pub fn load_bf16(&self, name: &str) -> Result<(Vec<usize>, Vec<bf16>), WeightError> {
+        let entry = self
+            .entries
+            .get(name)
+            .ok_or_else(|| WeightError::MissingTensor(name.to_string()))?;
+        let num_elems: usize = entry.shape.iter().product();
+        if entry.dtype == StDtype::BF16 {
+            let raw = self.read_raw_tensor(entry)?;
+            let mut out = Vec::with_capacity(num_elems);
+            for chunk in raw.chunks_exact(2) {
+                out.push(bf16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+            return Ok((entry.shape.clone(), out));
+        }
+        let (shape, f32s) = self.load_f32(name)?;
+        Ok((shape, f32s.into_iter().map(bf16::from_f32).collect()))
     }
 
     #[cfg(feature = "cuda-nvrtc")]
@@ -270,8 +565,7 @@ impl SafetensorsArchive {
         name: &str,
         rt: &ert_tensor::CudaRuntime,
     ) -> Result<(Vec<usize>, cudarc::driver::CudaSlice<bf16>), WeightError> {
-        let (shape, host_f32) = self.load_f32(name)?;
-        let host_bf16: Vec<bf16> = host_f32.into_iter().map(bf16::from_f32).collect();
+        let (shape, host_bf16) = self.load_bf16(name)?;
         let dev = rt
             .stream()
             .clone_htod(&host_bf16)
@@ -289,8 +583,8 @@ impl SafetensorsArchive {
     ) -> Result<cudarc::driver::CudaSlice<bf16>, WeightError> {
         let mut combined = Vec::new();
         for &name in names {
-            let (_, host_f32) = self.load_f32(name)?;
-            combined.extend(host_f32.into_iter().map(bf16::from_f32));
+            let (_, host_bf16) = self.load_bf16(name)?;
+            combined.extend(host_bf16);
         }
         rt.stream()
             .clone_htod(&combined)

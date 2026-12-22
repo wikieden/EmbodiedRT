@@ -2,6 +2,25 @@
 
 All notable changes to **EmbodiedRT** are documented in this file.
 
+## [0.2.0] - 2026-12-22
+
+Major Blackwell performance & memory release: **3×–31× Unified RAM reduction** via streaming Safetensors loading, native **4-bit Blackwell `NVFP4` (`CUDA_R_4F_E2M1`, `VEC16_UE4M3`)** Tensor Core GEMM (**2.25× speedup over `BF16`**), and boundary-protected `MXFP8-Mixed` tuning.
+
+### Highlights
+- **Streaming `SafetensorsArchive` Weight Loader (`ert-paradigms`)**:
+  - Parses only the ~64 KB JSON header on `from_file` and streams individual tensors on demand (with zero-conversion `BF16` fast path), eliminating full multi-GB checkpoint residency in Unified RAM.
+  - Verified live on Jetson Thor (`thor57`, `tegrastats`):
+    - `GR00T N1.7-3B`: Unified RAM Δ **`+7,015 MB → +477 MB` (`14.7×` lower, `2.6×` smaller than TensorRT `+1,243 MB`)**, board power `VIN = 39.3 W`, **`Perf/Watt = 1.00 Hz/W` (`2.08×` TensorRT `0.48 Hz/W`)**.
+    - `Motubrain 2.0 Nano`: Unified RAM Δ **`+16,073 MB → +511 MB` (`31.5×` lower)**, cold load `8.33s → 5.93s`.
+    - `Cosmos-Policy-2B`: Unified RAM Δ **`+4,002 MB → +471 MB` (`8.5×` lower)**.
+    - `π0.5 18L`: Unified RAM Δ **`+2,241 MB → +662 MB` (`3.4×` lower)**.
+    - `SmolVLA 16L`: Unified RAM Δ **`+1,402 MB → +518 MB` (`2.7×` lower)**.
+- **Native Blackwell 4-Bit `NVFP4` (`VEC16_UE4M3`) GEMM (`ert-tensor`)**:
+  - Implemented `CudaRuntime::linear_nvfp4_vec16` using CUDA 13.2 `CUDA_R_4F_E2M1 = 33` + `CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3 = 1` with 128×4 swizzled scales and two-level global×block scaling.
+  - Verified on `thor57` (`128× [64, 1536]×[6144, 1536]^T`): **`2.25×` speedup over `BF16`** (`1.00 ms` vs `2.25 ms`, `SNR = 21.27 dB`).
+- **Boundary-Protected `MXFP8-Mixed` (`Motubrain 2.0 Nano`)**:
+  - Keeps first 2 and last 2 MoT Action Expert blocks in `BF16` and middle 22 blocks in native Blackwell `MXFP8-VEC32` (`p50 = 76.26 ms`, `SNR = 28.01 dB`, `Cosine = 0.999212`).
+
 ## [0.1.0] - 2026-12-20
 
 Initial public open-source release of **EmbodiedRT** — a Rust-first deterministic inference engine, runtime, and optimizer for embodied AI (VLA / WAM / multimodal robotics).
