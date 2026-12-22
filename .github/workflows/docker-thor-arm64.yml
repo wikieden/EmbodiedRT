@@ -1,7 +1,7 @@
 name: Publish Jetson Thor CUDA image
 on:
   push:
-    branches: [packaging/jetson-thor-v0.1.0]
+    branches: [packaging/jetson-thor-v0.2.1]
     paths:
       - 'docker/Dockerfile.thor-arm64'
       - '.github/workflows/docker-thor-arm64.yml'
@@ -9,28 +9,33 @@ permissions:
   contents: read
   packages: write
 concurrency:
-  group: embodiedrt-thor-arm64-v0.1.0
+  group: embodiedrt-thor-arm64-v0.2.1
 jobs:
   build:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 35
     env:
-      IMAGE: ghcr.io/wikieden/embodiedrt:0.1.0-thor-cuda13.2
+      RELEASE_SHA: 81f254d58718a0daae988950a615e6cb657c232c
+      IMAGE: ghcr.io/wikieden/embodiedrt:0.2.1-thor-cuda13.2
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: 81f254d58718a0daae988950a615e6cb657c232c
           persist-credentials: false
       - name: Build native ARM64 image
         run: |
           test "$(uname -m)" = aarch64
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
           docker build --platform linux/arm64 \
             --label org.opencontainers.image.source=https://github.com/wikieden/EmbodiedRT \
-            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.revision=$RELEASE_SHA" \
             -f docker/Dockerfile.thor-arm64 -t "$IMAGE" .
       - name: Check architecture and default CLI demo
         run: |
           test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE")" = linux/arm64
           docker run --rm --network none "$IMAGE"
+          docker run --rm --network none "$IMAGE" audit
+          docker run --rm --network none "$IMAGE" plan
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
