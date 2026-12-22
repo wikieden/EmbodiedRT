@@ -79,10 +79,10 @@ docker run --rm ghcr.io/wikieden/embodiedrt:0.2.0 audit
 
 ### Jetson Thor 容器（ARM64，CUDA 13.2）
 
-在 Jetson Thor（Linux ARM64）上，使用兼容 CUDA 13.2 的 JetPack / 驱动，并在 Docker 中配置 NVIDIA 容器运行时。Thor 专用标签是 `0.2.0-thor-cuda13.2`。上面的 `0.2.0` 仅用于 CPU（amd64/arm64），`0.2.0-cuda13.2` 仅支持 x86-64。
+在 Jetson Thor（Linux ARM64）上，使用兼容 CUDA 13.2 的 JetPack / 驱动，并在 Docker 中配置 NVIDIA 容器运行时。Thor 专用标签是 `0.2.1-thor-cuda13.2`。上面的 `0.2.0` 仅用于 CPU（amd64/arm64），`0.2.0-cuda13.2` 仅支持 x86-64。
 
 ```bash
-img=ghcr.io/wikieden/embodiedrt:0.2.0-thor-cuda13.2
+img=ghcr.io/wikieden/embodiedrt:0.2.1-thor-cuda13.2
 docker pull "$img"
 docker run --rm --network none --runtime=nvidia \
   -e NVIDIA_VISIBLE_DEVICES=all -e NVIDIA_DRIVER_CAPABILITIES=compute,utility \

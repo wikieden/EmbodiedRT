@@ -74,10 +74,10 @@ docker run --rm ghcr.io/wikieden/embodiedrt:0.2.0 audit
 
 ### Docker on Jetson Thor (ARM64, CUDA 13.2)
 
-On Jetson Thor (Linux ARM64), use a CUDA 13.2-compatible JetPack/driver and configure Docker with the NVIDIA Container Runtime. Use `0.2.0-thor-cuda13.2` for Thor. The `0.2.0` tag above is CPU-only (amd64/arm64), and `0.2.0-cuda13.2` is x86-64 only.
+On Jetson Thor (Linux ARM64), use a CUDA 13.2-compatible JetPack/driver and configure Docker with the NVIDIA Container Runtime. Use `0.2.1-thor-cuda13.2` for Thor. The `0.2.0` tag above is CPU-only (amd64/arm64), and `0.2.0-cuda13.2` is x86-64 only.
 
 ```bash
-img=ghcr.io/wikieden/embodiedrt:0.2.0-thor-cuda13.2
+img=ghcr.io/wikieden/embodiedrt:0.2.1-thor-cuda13.2
 docker pull "$img"
 docker run --rm --network none --runtime=nvidia \
   -e NVIDIA_VISIBLE_DEVICES=all -e NVIDIA_DRIVER_CAPABILITIES=compute,utility \
