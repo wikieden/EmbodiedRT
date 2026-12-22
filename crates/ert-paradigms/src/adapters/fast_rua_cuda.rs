@@ -1,8 +1,8 @@
-//! Real-Weight CUDA Backbone for **Fast-RUA-4B** (`Haodong082399/Fast-RUA-4B-SFT`, Qwen3.5-4B,
-//! `arXiv:2612.06021`): 32 layers (24 Hybrid Gated Linear-Attention + 8 Full GQA Attention +
-//! SwiGLU MLPs, `hidden=2560`, `intermediate=9216`).
+//! Real-Weight CUDA Backbone for **Fast-RUA / Native-RUA** (`Qwen3.5` 4B / 9B / 27B,
+//! `arXiv:2612.06021` & `arXiv:2612.28879`): dynamically infers `hidden`, `mlp_i`, `layers`,
+//! and linear/full-attention projection dimensions straight from the `SafetensorsArchive` header.
 //!
-//! Supports streaming `SafetensorsArchive` weight upload (zero 10 GB host RAM bloat),
+//! Supports streaming `SafetensorsArchive` weight upload (zero multi-GB host RAM bloat),
 //! `BF16` and native Blackwell group-32 `MXFP8` (`VEC32_UE8M0`) with boundary-layer `BF16`
 //! protection, and single-stream `CudaGraph` capture & replay for sub-second RUA tool calling.
 
@@ -12,13 +12,60 @@ use ert_tensor::{CudaGraphPool, CudaRuntime, GraphBucketKey};
 
 use crate::weights::SafetensorsArchive;
 
-pub const LAYERS: usize = 32;
-pub const HIDDEN: usize = 2560;
-pub const MLP_I: usize = 9216;
-pub const ATTN_OUT_DIM: usize = 4096;
-pub const LINEAR_QKV_DIM: usize = 8192;
-pub const FULL_Q_DIM: usize = 8192;
-pub const FULL_KV_DIM: usize = 1024;
+#[derive(Debug, Clone, Copy)]
+pub struct FastRuaDims {
+    pub layers: usize,
+    pub hidden: usize,
+    pub mlp_i: usize,
+    pub attn_out_dim: usize,
+    pub linear_qkv_dim: usize,
+    pub full_q_dim: usize,
+    pub full_kv_dim: usize,
+}
+
+impl FastRuaDims {
+    /// Infers exact Qwen3.5 hybrid backbone dimensions from safetensors metadata (works for 4B, 9B, 27B).
+    pub fn infer(archive: &SafetensorsArchive) -> Result<Self, String> {
+        let metas = archive.list_tensors().map_err(|e| format!("{e}"))?;
+        let shape_of = |name: &str| -> Result<Vec<usize>, String> {
+            metas
+                .iter()
+                .find(|m| m.name == name)
+                .map(|m| m.shape.clone())
+                .ok_or_else(|| format!("missing tensor '{name}' in Fast-RUA checkpoint"))
+        };
+        let mut layers = 0usize;
+        while metas
+            .iter()
+            .any(|m| m.name == format!("model.language_model.layers.{layers}.input_layernorm.weight"))
+        {
+            layers += 1;
+        }
+        if layers == 0 {
+            return Err("no model.language_model.layers.* tensors found".to_string());
+        }
+        let gate0 = shape_of("model.language_model.layers.0.mlp.gate_proj.weight")?;
+        let mlp_i = gate0[0];
+        let hidden = gate0[1];
+        let qkv0 = shape_of("model.language_model.layers.0.linear_attn.in_proj_qkv.weight")?;
+        let z0 = shape_of("model.language_model.layers.0.linear_attn.in_proj_z.weight")?;
+        let linear_qkv_dim = qkv0[0];
+        let attn_out_dim = z0[0];
+        let q3 = shape_of("model.language_model.layers.3.self_attn.q_proj.weight")?;
+        let k3 = shape_of("model.language_model.layers.3.self_attn.k_proj.weight")?;
+        let full_q_dim = q3[0];
+        let full_kv_dim = k3[0];
+        Ok(Self {
+            layers,
+            hidden,
+            mlp_i,
+            attn_out_dim,
+            linear_qkv_dim,
+            full_q_dim,
+            full_kv_dim,
+        })
+    }
+}
 
 struct Mxfp8Matrix {
     data: CudaSlice<u8>,
@@ -32,15 +79,15 @@ enum FastRuaLinear {
 
 enum AttnBranch {
     Linear {
-        in_proj_qkv: FastRuaLinear, // [8192, 2560]
-        in_proj_z: FastRuaLinear,   // [4096, 2560]
-        out_proj: FastRuaLinear,    // [2560, 4096]
+        in_proj_qkv: FastRuaLinear,
+        in_proj_z: FastRuaLinear,
+        out_proj: FastRuaLinear,
     },
     FullGqa {
-        q_proj: FastRuaLinear, // [8192, 2560]
-        k_proj: FastRuaLinear, // [1024, 2560]
-        v_proj: FastRuaLinear, // [1024, 2560]
-        o_proj: FastRuaLinear, // [2560, 4096]
+        q_proj: FastRuaLinear,
+        k_proj: FastRuaLinear,
+        v_proj: FastRuaLinear,
+        o_proj: FastRuaLinear,
     },
 }
 
@@ -48,9 +95,9 @@ struct FastRuaLayer {
     in_norm: CudaSlice<f32>,
     post_norm: CudaSlice<f32>,
     attn: AttnBranch,
-    gate_proj: FastRuaLinear, // [9216, 2560]
-    up_proj: FastRuaLinear,   // [9216, 2560]
-    down_proj: FastRuaLinear, // [2560, 9216]
+    gate_proj: FastRuaLinear,
+    up_proj: FastRuaLinear,
+    down_proj: FastRuaLinear,
 }
 
 fn quantize_f32_to_mxfp8_vec32(vals: &[f32], rows: usize, k: usize) -> (Vec<u8>, Vec<u8>) {
@@ -107,39 +154,41 @@ fn f32_to_fp8_e4m3_bits(v: f32) -> u8 {
     sign | ((e4 as u8) << 3) | m3
 }
 
-/// Real-weight 32-layer Fast-RUA-4B CUDA decoder with single-stream `CudaGraph` capture.
-pub struct FastRua4BCuda {
+/// Real-weight Qwen3.5 Fast-RUA CUDA decoder (supports 4B, 9B, 27B) with single-stream `CudaGraph`.
+pub struct FastRuaQwen35Cuda {
+    pub dims: FastRuaDims,
     tokens: usize,
     layers: Vec<FastRuaLayer>,
     final_norm: CudaSlice<f32>,
     // Pre-allocated zero-malloc workspace
     h: CudaSlice<f32>,
     h_norm: CudaSlice<half::bf16>,
-    qkv_buf: CudaSlice<half::bf16>,    // [tokens, 8192]
-    z_buf: CudaSlice<half::bf16>,      // [tokens, 4096]
-    k_buf: CudaSlice<half::bf16>,      // [tokens, 1024]
-    v_buf: CudaSlice<half::bf16>,      // [tokens, 1024]
-    attn_out: CudaSlice<half::bf16>,   // [tokens, 2560]
-    mlp_gate: CudaSlice<half::bf16>,   // [tokens, 9216]
-    mlp_up: CudaSlice<half::bf16>,     // [tokens, 9216]
-    mlp_act: CudaSlice<half::bf16>,    // [tokens, 9216]
-    mlp_out: CudaSlice<half::bf16>,    // [tokens, 2560]
-    out_f32: CudaSlice<f32>,           // [tokens, 2560]
-    mxfp8_x: CudaSlice<u8>,            // [tokens, 9216]
-    mxfp8_x_scales: CudaSlice<u8>,     // max swizzled scale buffer
+    qkv_buf: CudaSlice<half::bf16>,
+    z_buf: CudaSlice<half::bf16>,
+    k_buf: CudaSlice<half::bf16>,
+    v_buf: CudaSlice<half::bf16>,
+    attn_out: CudaSlice<half::bf16>,
+    mlp_gate: CudaSlice<half::bf16>,
+    mlp_up: CudaSlice<half::bf16>,
+    mlp_act: CudaSlice<half::bf16>,
+    mlp_out: CudaSlice<half::bf16>,
+    out_f32: CudaSlice<f32>,
+    mxfp8_x: CudaSlice<u8>,
+    mxfp8_x_scales: CudaSlice<u8>,
     graph_pool: CudaGraphPool,
 }
 
-impl FastRua4BCuda {
-    /// Streams all 32 layers from `Haodong082399/Fast-RUA-4B-SFT` `model.safetensors` onto GPU.
-    /// When `use_mxfp8` is true, middle layers `[2..30]` use native Blackwell `MXFP8-VEC32`
-    /// while boundary layers `0, 1, 30, 31` stay in `BF16`.
+impl FastRuaQwen35Cuda {
+    /// Streams all layers from a `Fast-RUA` (`4B`/`9B`/`27B`) `model.safetensors` onto GPU.
+    /// When `use_mxfp8` is true, middle layers `[2..layers-2]` use native Blackwell `MXFP8-VEC32`
+    /// while first 2 and last 2 layers stay in `BF16`.
     pub fn from_safetensors(
         archive: &SafetensorsArchive,
         rt: &CudaRuntime,
         tokens: usize,
         use_mxfp8: bool,
     ) -> Result<Self, String> {
+        let dims = FastRuaDims::infer(archive)?;
         let s = rt.stream();
         let up_f32 = |name: &str| -> Result<CudaSlice<f32>, String> {
             let (_, vals) = archive.load_f32(name).map_err(|e| format!("{e}"))?;
@@ -162,9 +211,9 @@ impl FastRua4BCuda {
             }
         };
 
-        let mut layers = Vec::with_capacity(LAYERS);
-        for l in 0..LAYERS {
-            let layer_mxfp8 = use_mxfp8 && l >= 2 && l + 2 < LAYERS;
+        let mut layers = Vec::with_capacity(dims.layers);
+        for l in 0..dims.layers {
+            let layer_mxfp8 = use_mxfp8 && l >= 2 && l + 2 < dims.layers;
             let p = format!("model.language_model.layers.{l}");
             let in_norm = up_f32(&format!("{p}.input_layernorm.weight"))?;
             let post_norm = up_f32(&format!("{p}.post_attention_layernorm.weight"))?;
@@ -195,28 +244,31 @@ impl FastRua4BCuda {
             });
         }
         let final_norm = up_f32("model.language_model.norm.weight")?;
+        let max_qkv = dims.linear_qkv_dim.max(dims.full_q_dim);
+        let max_k = dims.mlp_i.max(dims.attn_out_dim).max(dims.hidden);
         let alloc_bf16 = |n: usize| s.alloc_zeros::<half::bf16>(n).map_err(|e| format!("alloc: {e}"));
         let alloc_f32 = |n: usize| s.alloc_zeros::<f32>(n).map_err(|e| format!("alloc: {e}"));
         let alloc_u8 = |n: usize| s.alloc_zeros::<u8>(n).map_err(|e| format!("alloc: {e}"));
 
         Ok(Self {
+            dims,
             tokens,
             layers,
             final_norm,
-            h: alloc_f32(tokens * HIDDEN)?,
-            h_norm: alloc_bf16(tokens * HIDDEN)?,
-            qkv_buf: alloc_bf16(tokens * LINEAR_QKV_DIM)?,
-            z_buf: alloc_bf16(tokens * ATTN_OUT_DIM)?,
-            k_buf: alloc_bf16(tokens * FULL_KV_DIM)?,
-            v_buf: alloc_bf16(tokens * FULL_KV_DIM)?,
-            attn_out: alloc_bf16(tokens * HIDDEN)?,
-            mlp_gate: alloc_bf16(tokens * MLP_I)?,
-            mlp_up: alloc_bf16(tokens * MLP_I)?,
-            mlp_act: alloc_bf16(tokens * MLP_I)?,
-            mlp_out: alloc_bf16(tokens * HIDDEN)?,
-            out_f32: alloc_f32(tokens * HIDDEN)?,
-            mxfp8_x: alloc_u8(tokens * MLP_I)?,
-            mxfp8_x_scales: alloc_u8(CudaRuntime::mxfp8_swizzled_scale_len(tokens, MLP_I))?,
+            h: alloc_f32(tokens * dims.hidden)?,
+            h_norm: alloc_bf16(tokens * dims.hidden)?,
+            qkv_buf: alloc_bf16(tokens * max_qkv)?,
+            z_buf: alloc_bf16(tokens * dims.attn_out_dim)?,
+            k_buf: alloc_bf16(tokens * dims.full_kv_dim)?,
+            v_buf: alloc_bf16(tokens * dims.full_kv_dim)?,
+            attn_out: alloc_bf16(tokens * dims.hidden)?,
+            mlp_gate: alloc_bf16(tokens * dims.mlp_i)?,
+            mlp_up: alloc_bf16(tokens * dims.mlp_i)?,
+            mlp_act: alloc_bf16(tokens * dims.mlp_i)?,
+            mlp_out: alloc_bf16(tokens * dims.hidden)?,
+            out_f32: alloc_f32(tokens * dims.hidden)?,
+            mxfp8_x: alloc_u8(tokens * max_k)?,
+            mxfp8_x_scales: alloc_u8(CudaRuntime::mxfp8_swizzled_scale_len(tokens, max_k))?,
             graph_pool: CudaGraphPool::new(),
         })
     }
@@ -244,7 +296,7 @@ impl FastRua4BCuda {
         }
     }
 
-    /// Captures all 32 layers into a single zero-malloc `CudaGraph`.
+    /// Captures all layers into a single zero-malloc `CudaGraph`.
     pub fn capture_graph(
         &mut self,
         rt: &CudaRuntime,
@@ -253,17 +305,15 @@ impl FastRua4BCuda {
         let key = GraphBucketKey {
             prefix_bucket: 0,
             action_horizon: self.tokens,
-            ode_steps: LAYERS,
+            ode_steps: self.dims.layers,
         };
-
-        // Warmup cuBLASLt algo cache outside capture
         self.run_once(rt, kernels).map_err(|e| format!("{e}"))?;
         rt.synchronize().map_err(|e| format!("{e}"))?;
 
         let mut pool = std::mem::take(&mut self.graph_pool);
         let res = pool.capture(key, rt.stream(), |_s| self.run_once(rt, kernels));
         self.graph_pool = pool;
-        res.map_err(|e| format!("FastRua4B graph capture: {e}"))?;
+        res.map_err(|e| format!("FastRuaQwen35 graph capture: {e}"))?;
         Ok(key)
     }
 
@@ -273,10 +323,11 @@ impl FastRua4BCuda {
         kernels: &CudaKernelContext,
     ) -> Result<(), ert_tensor::TensorError> {
         let t = self.tokens;
+        let d = self.dims;
         let map_k = ert_tensor::TensorError::CudaDriver;
         for lw in &self.layers {
             kernels
-                .rmsnorm_f32_to_bf16_cuda(&self.h, &lw.in_norm, &mut self.h_norm, t, HIDDEN, 1e-6)
+                .rmsnorm_f32_to_bf16_cuda(&self.h, &lw.in_norm, &mut self.h_norm, t, d.hidden, 1e-6)
                 .map_err(map_k)?;
             match &lw.attn {
                 AttnBranch::Linear {
@@ -284,9 +335,9 @@ impl FastRua4BCuda {
                     in_proj_z,
                     out_proj,
                 } => {
-                    Self::run_linear(rt, kernels, &self.h_norm, &mut self.mxfp8_x, &mut self.mxfp8_x_scales, in_proj_qkv, &mut self.qkv_buf, t, HIDDEN, LINEAR_QKV_DIM)?;
-                    Self::run_linear(rt, kernels, &self.h_norm, &mut self.mxfp8_x, &mut self.mxfp8_x_scales, in_proj_z, &mut self.z_buf, t, HIDDEN, ATTN_OUT_DIM)?;
-                    Self::run_linear(rt, kernels, &self.z_buf, &mut self.mxfp8_x, &mut self.mxfp8_x_scales, out_proj, &mut self.attn_out, t, ATTN_OUT_DIM, HIDDEN)?;
+                    Self::run_linear(rt, kernels, &self.h_norm, &mut self.mxfp8_x, &mut self.mxfp8_x_scales, in_proj_qkv, &mut self.qkv_buf, t, d.hidden, d.linear_qkv_dim)?;
+                    Self::run_linear(rt, kernels, &self.h_norm, &mut self.mxfp8_x, &mut self.mxfp8_x_scales, in_proj_z, &mut self.z_buf, t, d.hidden, d.attn_out_dim)?;
+                    Self::run_linear(rt, kernels, &self.z_buf, &mut self.mxfp8_x, &mut self.mxfp8_x_scales, out_proj, &mut self.attn_out, t, d.attn_out_dim, d.hidden)?;
                 }
                 AttnBranch::FullGqa {
                     q_proj,
@@ -294,30 +345,29 @@ impl FastRua4BCuda {
                     v_proj,
                     o_proj,
                 } => {
-                    Self::run_linear(rt, kernels, &self.h_norm, &mut self.mxfp8_x, &mut self.mxfp8_x_scales, q_proj, &mut self.qkv_buf, t, HIDDEN, FULL_Q_DIM)?;
-                    Self::run_linear(rt, kernels, &self.h_norm, &mut self.mxfp8_x, &mut self.mxfp8_x_scales, k_proj, &mut self.k_buf, t, HIDDEN, FULL_KV_DIM)?;
-                    Self::run_linear(rt, kernels, &self.h_norm, &mut self.mxfp8_x, &mut self.mxfp8_x_scales, v_proj, &mut self.v_buf, t, HIDDEN, FULL_KV_DIM)?;
-                    Self::run_linear(rt, kernels, &self.z_buf, &mut self.mxfp8_x, &mut self.mxfp8_x_scales, o_proj, &mut self.attn_out, t, ATTN_OUT_DIM, HIDDEN)?;
+                    Self::run_linear(rt, kernels, &self.h_norm, &mut self.mxfp8_x, &mut self.mxfp8_x_scales, q_proj, &mut self.qkv_buf, t, d.hidden, d.full_q_dim)?;
+                    Self::run_linear(rt, kernels, &self.h_norm, &mut self.mxfp8_x, &mut self.mxfp8_x_scales, k_proj, &mut self.k_buf, t, d.hidden, d.full_kv_dim)?;
+                    Self::run_linear(rt, kernels, &self.h_norm, &mut self.mxfp8_x, &mut self.mxfp8_x_scales, v_proj, &mut self.v_buf, t, d.hidden, d.full_kv_dim)?;
+                    Self::run_linear(rt, kernels, &self.z_buf, &mut self.mxfp8_x, &mut self.mxfp8_x_scales, o_proj, &mut self.attn_out, t, d.attn_out_dim, d.hidden)?;
                 }
             }
-            kernels.add_bf16_to_f32_inplace_cuda(&mut self.h, &self.attn_out, t * HIDDEN).map_err(map_k)?;
+            kernels.add_bf16_to_f32_inplace_cuda(&mut self.h, &self.attn_out, t * d.hidden).map_err(map_k)?;
             kernels
-                .rmsnorm_f32_to_bf16_cuda(&self.h, &lw.post_norm, &mut self.h_norm, t, HIDDEN, 1e-6)
+                .rmsnorm_f32_to_bf16_cuda(&self.h, &lw.post_norm, &mut self.h_norm, t, d.hidden, 1e-6)
                 .map_err(map_k)?;
-            Self::run_linear(rt, kernels, &self.h_norm, &mut self.mxfp8_x, &mut self.mxfp8_x_scales, &lw.gate_proj, &mut self.mlp_gate, t, HIDDEN, MLP_I)?;
-            Self::run_linear(rt, kernels, &self.h_norm, &mut self.mxfp8_x, &mut self.mxfp8_x_scales, &lw.up_proj, &mut self.mlp_up, t, HIDDEN, MLP_I)?;
-            kernels.swiglu_bf16_fp32acc_cuda(&self.mlp_gate, &self.mlp_up, &mut self.mlp_act, t * MLP_I).map_err(map_k)?;
-            Self::run_linear(rt, kernels, &self.mlp_act, &mut self.mxfp8_x, &mut self.mxfp8_x_scales, &lw.down_proj, &mut self.mlp_out, t, MLP_I, HIDDEN)?;
-            kernels.add_bf16_to_f32_inplace_cuda(&mut self.h, &self.mlp_out, t * HIDDEN).map_err(map_k)?;
+            Self::run_linear(rt, kernels, &self.h_norm, &mut self.mxfp8_x, &mut self.mxfp8_x_scales, &lw.gate_proj, &mut self.mlp_gate, t, d.hidden, d.mlp_i)?;
+            Self::run_linear(rt, kernels, &self.h_norm, &mut self.mxfp8_x, &mut self.mxfp8_x_scales, &lw.up_proj, &mut self.mlp_up, t, d.hidden, d.mlp_i)?;
+            kernels.swiglu_bf16_fp32acc_cuda(&self.mlp_gate, &self.mlp_up, &mut self.mlp_act, t * d.mlp_i).map_err(map_k)?;
+            Self::run_linear(rt, kernels, &self.mlp_act, &mut self.mxfp8_x, &mut self.mxfp8_x_scales, &lw.down_proj, &mut self.mlp_out, t, d.mlp_i, d.hidden)?;
+            kernels.add_bf16_to_f32_inplace_cuda(&mut self.h, &self.mlp_out, t * d.hidden).map_err(map_k)?;
         }
         kernels
-            .rmsnorm_f32_to_bf16_cuda(&self.h, &self.final_norm, &mut self.h_norm, t, HIDDEN, 1e-6)
+            .rmsnorm_f32_to_bf16_cuda(&self.h, &self.final_norm, &mut self.h_norm, t, d.hidden, 1e-6)
             .map_err(map_k)?;
-        kernels.bf16_to_f32_cuda(&self.h_norm, &mut self.out_f32, t * HIDDEN).map_err(map_k)?;
+        kernels.bf16_to_f32_cuda(&self.h_norm, &mut self.out_f32, t * d.hidden).map_err(map_k)?;
         Ok(())
     }
 
-    /// Replays the captured 32-layer graph for `hidden_in` (`[tokens * 2560]`).
     pub fn replay(
         &mut self,
         rt: &CudaRuntime,
@@ -340,11 +390,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cuda_fast_rua_4b_real_32layer_decode_step() {
-        let path = std::env::var("FAST_RUA_4B_SAFETENSORS")
+    fn cuda_fast_rua_real_32layer_decode_step() {
+        let path = std::env::var("FAST_RUA_SAFETENSORS")
+            .or_else(|_| std::env::var("FAST_RUA_4B_SAFETENSORS"))
             .unwrap_or_else(|_| "/home/robotic/models/fast_rua_4b/model.safetensors".to_string());
         if !std::path::Path::new(&path).exists() {
-            println!("[SKIP] Fast-RUA-4B checkpoint not found at {path}");
+            println!("[SKIP] Fast-RUA checkpoint not found at {path}");
             return;
         }
         let use_mxfp8 = std::env::var("ERT_USE_MXFP8").map(|v| v == "1").unwrap_or(false);
@@ -357,13 +408,14 @@ mod tests {
         let kernels = CudaKernelContext::with_context_and_stream(rt.context().clone(), rt.stream().clone())
             .expect("NVRTC init failed");
         let t_load = std::time::Instant::now();
-        let archive = SafetensorsArchive::from_file(&path).expect("open Fast-RUA-4B safetensors");
-        let mut model = FastRua4BCuda::from_safetensors(&archive, &rt, tokens, use_mxfp8)
-            .expect("FastRua4BCuda load");
+        let archive = SafetensorsArchive::from_file(&path).expect("open Fast-RUA safetensors");
+        let mut model = FastRuaQwen35Cuda::from_safetensors(&archive, &rt, tokens, use_mxfp8)
+            .expect("FastRuaQwen35Cuda load");
         let load_s = t_load.elapsed().as_secs_f64();
-        let key = model.capture_graph(&rt, &kernels).expect("FastRua4BCuda capture");
+        let d = model.dims;
+        let key = model.capture_graph(&rt, &kernels).expect("FastRuaQwen35Cuda capture");
 
-        let x: Vec<f32> = (0..tokens * HIDDEN).map(|i| ((i as f32) * 0.013).sin() * 0.25).collect();
+        let x: Vec<f32> = (0..tokens * d.hidden).map(|i| ((i as f32) * 0.013).sin() * 0.25).collect();
         for _ in 0..3 {
             let _ = model.replay(&rt, &key, &x).unwrap();
         }
@@ -380,7 +432,10 @@ mod tests {
         let p99 = ms[(iters * 99) / 100];
         let mode = if use_mxfp8 { "MXFP8-Mix" } else { "BF16" };
         println!(
-            "[REAL Fast-RUA-4B 32L Qwen3.5 {mode} + CudaGraph] load={load_s:.2}s | tokens={tokens}: p50={p50:.2} ms, p99={p99:.2} ms ({:.1} tok/s), 32-tok tool call ~{:.0} ms | sample0={:.5}",
+            "[REAL Fast-RUA Qwen3.5 ({}L H={} I={}) {mode} + CudaGraph] load={load_s:.2}s | tokens={tokens}: p50={p50:.2} ms, p99={p99:.2} ms ({:.1} tok/s), 32-tok tool call ~{:.0} ms | sample0={:.5}",
+            d.layers,
+            d.hidden,
+            d.mlp_i,
             (tokens as f64) * 1000.0 / p50,
             p50 * 32.0 / (tokens as f64),
             last[0]
