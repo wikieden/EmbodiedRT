@@ -153,6 +153,8 @@ impl ModelRegistry {
                 "roboterax/fast-rua",
                 "qwen3_5",
                 "qwen3_5forconditionalgeneration",
+                "qwen4_moe",
+                "qwen4moeforconditionalgeneration",
             ],
             default_spec: fast_rua_default_spec,
             hydrate_from_json: hydrate_common_json,

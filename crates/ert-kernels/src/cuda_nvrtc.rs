@@ -1632,6 +1632,77 @@ extern "C" __global__ void bf16_to_mxfp8_vec32_kernel(
     }
 }
 
+__device__ __forceinline__ unsigned char f32_to_e2m1_rn(float x) {
+    unsigned char sign = (x < 0.0f) ? 8u : 0u;
+    float ax = fabsf(x);
+    unsigned char mag;
+    if (ax < 0.25f) mag = 0u;
+    else if (ax < 0.75f) mag = 1u;
+    else if (ax < 1.25f) mag = 2u;
+    else if (ax < 1.75f) mag = 3u;
+    else if (ax < 2.5f)  mag = 4u;
+    else if (ax < 3.5f)  mag = 5u;
+    else if (ax < 5.0f)  mag = 6u;
+    else                 mag = 7u;
+    return sign | mag;
+}
+
+__device__ __forceinline__ float ue4m3_to_f32_val(unsigned char code) {
+    int exp = (code >> 3) & 15;
+    int mant = code & 7;
+    if (exp == 0) return (float)mant * (1.0f / 512.0f);
+    return (1.0f + (float)mant * 0.125f) * ldexpf(1.0f, exp - 7);
+}
+
+// Fused half-warp-per-16-element BF16 -> Blackwell 4-bit NVFP4 (E2M1 packed + 128x4 swizzled UE4M3 scales).
+// Uses caller-supplied `global_scale` (e.g. 1/64) so block UE4M3 scales stay centered in [0..448].
+extern "C" __global__ void bf16_to_nvfp4_vec16_kernel(
+    const unsigned short* __restrict__ x_bf16,
+    unsigned char* __restrict__ out_fp4,
+    unsigned char* __restrict__ out_scales_ue4m3,
+    int rows,
+    int k,
+    float global_scale
+) {
+    int k_blocks = k >> 4;
+    int total_blocks = rows * k_blocks;
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int blk_id = tid >> 4;
+    int lane16 = tid & 15;
+    if (blk_id >= total_blocks) return;
+
+    int row = blk_id / k_blocks;
+    int kb = blk_id % k_blocks;
+    int elem_idx = row * k + (kb << 4) + lane16;
+    float v = bf16_to_f32_val(x_bf16[elem_idx]);
+    float amax = fabsf(v);
+    for (int offset = 8; offset > 0; offset >>= 1) {
+        float other = __shfl_xor_sync(0xFFFFFFFFu, amax, offset, 16);
+        if (other > amax) amax = other;
+    }
+
+    float raw_sc = amax / (6.0f * global_scale);
+    if (raw_sc < 1e-6f) raw_sc = 1e-6f;
+    unsigned char sc_code = f32_to_fp8_e4m3_rn(raw_sc) & 0x7Fu;
+    float eff_sc = ue4m3_to_f32_val(sc_code) * global_scale;
+    float inv_sc = (eff_sc > 1e-12f) ? (1.0f / eff_sc) : 0.0f;
+    unsigned char nib = f32_to_e2m1_rn(v * inv_sc);
+    unsigned char hi_nib = (unsigned char)__shfl_down_sync(0xFFFFFFFFu, (unsigned int)nib, 1, 16);
+    if ((lane16 & 1) == 0) {
+        out_fp4[elem_idx >> 1] = (unsigned char)((hi_nib << 4) | (nib & 0x0Fu));
+    }
+
+    if (lane16 == 0) {
+        int k_tiles = (k_blocks + 3) >> 2;
+        int tile_r = row >> 7;
+        int tile_k = kb >> 2;
+        int r_in = row & 127;
+        int k_in = kb & 3;
+        int swz = ((tile_r * k_tiles + tile_k) << 9) + ((r_in & 31) << 4) + ((r_in >> 5) << 2) + k_in;
+        out_scales_ue4m3[swz] = sc_code;
+    }
+}
+
 // Fused packed QKV `[S, 3*nh*hd]` -> separate `q_hsd, k_hsd, v_hsd [nh, S, hd]` in 1 launch (replaces 3 in GR00T!).
 extern "C" __global__ void qkv_split_transpose_bf16_kernel(
     const unsigned short* __restrict__ qkv,
@@ -2275,6 +2346,7 @@ pub struct CudaKernelContext {
     fn_swiglu_packed_bf16: CudaFunction,
     fn_reglu_packed_bf16: CudaFunction,
     fn_bf16_to_mxfp8_vec32: CudaFunction,
+    fn_bf16_to_nvfp4_vec16: CudaFunction,
     fn_geglu_packed_bf16: CudaFunction,
     fn_rope_bf16_strided: CudaFunction,
     fn_qkv_split_rope_mqa_bf16: CudaFunction,
@@ -2358,6 +2430,7 @@ impl CudaKernelContext {
         let fn_swiglu_packed_bf16 = load("swiglu_packed_bf16_fp32acc_kernel")?;
         let fn_reglu_packed_bf16 = load("reglu_packed_bf16_fp32acc_kernel")?;
         let fn_bf16_to_mxfp8_vec32 = load("bf16_to_mxfp8_vec32_kernel")?;
+        let fn_bf16_to_nvfp4_vec16 = load("bf16_to_nvfp4_vec16_kernel")?;
         let fn_geglu_packed_bf16 = load("geglu_packed_bf16_fp32acc_kernel")?;
         let fn_rope_bf16_strided = load("rope_bf16_strided_inplace_kernel")?;
         let fn_qkv_split_rope_mqa_bf16 = load("qkv_split_rope_mqa_bf16_kernel")?;
@@ -2430,6 +2503,7 @@ impl CudaKernelContext {
             fn_swiglu_packed_bf16,
             fn_reglu_packed_bf16,
             fn_bf16_to_mxfp8_vec32,
+            fn_bf16_to_nvfp4_vec16,
             fn_geglu_packed_bf16,
             fn_rope_bf16_strided,
             fn_qkv_split_rope_mqa_bf16,
@@ -3247,6 +3321,28 @@ impl CudaKernelContext {
         let mut b = self.stream.launch_builder(&self.fn_bf16_to_mxfp8_vec32);
         b.arg(x_bf16).arg(out_fp8).arg(out_scales_ue8m0).arg(&r_i).arg(&k_i);
         unsafe { b.launch(cfg) }.map_err(|e| format!("launch bf16_to_mxfp8_vec32 failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Quantizes `[rows, k]` BF16 activations to Blackwell 4-bit NVFP4 (`E2M1` packed +
+    /// 128×4 swizzled `UE4M3` scales) using 1 half-warp per 16-element K-block.
+    pub fn bf16_to_nvfp4_vec16_cuda(
+        &self,
+        x_bf16: &CudaSlice<half::bf16>,
+        out_fp4: &mut CudaSlice<u8>,
+        out_scales_ue4m3: &mut CudaSlice<u8>,
+        rows: usize,
+        k: usize,
+        global_scale: f32,
+    ) -> Result<(), String> {
+        let total_blocks = (rows * (k / 16)) as u32;
+        let threads = total_blocks * 16;
+        let grid = threads.div_ceil(256).max(1);
+        let (r_i, k_i) = (rows as i32, k as i32);
+        let cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_bf16_to_nvfp4_vec16);
+        b.arg(x_bf16).arg(out_fp4).arg(out_scales_ue4m3).arg(&r_i).arg(&k_i).arg(&global_scale);
+        unsafe { b.launch(cfg) }.map_err(|e| format!("launch bf16_to_nvfp4_vec16 failed: {e}"))?;
         Ok(())
     }
 
