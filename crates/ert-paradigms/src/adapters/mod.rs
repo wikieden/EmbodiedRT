@@ -16,6 +16,7 @@ pub mod groot2;
 pub mod groot_n17;
 pub mod motus2;
 pub mod pi05;
+pub mod rua;
 pub mod smolvla;
 pub mod smolvla_full;
 #[cfg(feature = "cuda-nvrtc")]
@@ -29,4 +30,8 @@ pub use groot2::{BimanualActionStep, Groot2Adapter, Groot2Day1Runner};
 pub use groot_n17::GrootN17Adapter;
 pub use motus2::{Motus2Adapter, Motus2ExpertMask, Motus2StepOutput, Motus2WamRunner};
 pub use pi05::Pi05Adapter;
+pub use rua::{
+    CameraCalibration, FastRuaAdapter, NativeRuaAdapter, OpenRuaHybridAdapter, RuaProfile,
+    RuaSpatialWorkspace, project_to_support_plane, triangulate_two_view,
+};
 pub use smolvla::SmolVlaAdapter;

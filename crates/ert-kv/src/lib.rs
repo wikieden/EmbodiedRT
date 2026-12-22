@@ -247,9 +247,113 @@ impl RollingKvWindow {
     }
 }
 
+/// A 3D scene anchor tracked across multi-turn Robot-Use Agent (RUA) episodes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnchoredStateEntry {
+    pub key: String,
+    pub position_m: [f32; 3],
+    pub reprojection_err_px: f32,
+    pub state_version: u64,
+    pub dirty: bool,
+}
+
+/// State-versioned episodic memory for long-horizon RUA episodes (inspired by Native-RUA):
+/// preserves valid 3D anchors across turns while marking moved/slipped objects dirty for
+/// targeted observation refresh instead of bloating KV context.
+#[derive(Debug, Default, Clone)]
+pub struct StateVersionedMemory {
+    version: u64,
+    anchors: HashMap<String, AnchoredStateEntry>,
+}
+
+impl StateVersionedMemory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn current_version(&self) -> u64 {
+        self.version
+    }
+
+    /// Advances the global scene state version (e.g., after a physical action or receipt).
+    pub fn bump_version(&mut self) -> u64 {
+        self.version += 1;
+        self.version
+    }
+
+    /// Inserts or refreshes a 3D anchor at the current state version and clears its dirty flag.
+    pub fn upsert_anchor(&mut self, key: &str, position_m: [f32; 3], reprojection_err_px: f32) -> u64 {
+        self.version += 1;
+        let v = self.version;
+        self.anchors.insert(
+            key.to_string(),
+            AnchoredStateEntry {
+                key: key.to_string(),
+                position_m,
+                reprojection_err_px,
+                state_version: v,
+                dirty: false,
+            },
+        );
+        v
+    }
+
+    /// Marks an anchor dirty (e.g. after a grasp slip or contact stall) so the RUA knows to re-ground it.
+    pub fn mark_dirty(&mut self, key: &str) -> bool {
+        if let Some(entry) = self.anchors.get_mut(key) {
+            entry.dirty = true;
+            self.version += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns a valid (non-dirty) anchor if present.
+    pub fn get_valid_anchor(&self, key: &str) -> Option<&AnchoredStateEntry> {
+        self.anchors.get(key).filter(|e| !e.dirty)
+    }
+
+    /// Prunes entries older than `min_version` (or marked dirty) to bound episodic memory size.
+    pub fn prune_stale(&mut self, min_version: u64) -> usize {
+        let before = self.anchors.len();
+        self.anchors
+            .retain(|_, e| !e.dirty && e.state_version >= min_version);
+        before - self.anchors.len()
+    }
+
+    pub fn len(&self) -> usize {
+        self.anchors.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.anchors.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_versioned_memory_tracks_anchors_dirty_and_pruning() {
+        let mut mem = StateVersionedMemory::new();
+        let v1 = mem.upsert_anchor("red_cup", [0.42, -0.15, 0.78], 0.8);
+        let v2 = mem.upsert_anchor("blue_bowl", [0.55, 0.10, 0.76], 1.1);
+        assert_eq!(v1, 1);
+        assert_eq!(v2, 2);
+        assert!(mem.get_valid_anchor("red_cup").is_some());
+
+        // Slip detected on red_cup -> marked dirty, no longer returned as valid
+        assert!(mem.mark_dirty("red_cup"));
+        assert!(mem.get_valid_anchor("red_cup").is_none());
+        assert!(mem.get_valid_anchor("blue_bowl").is_some());
+
+        // Prune dirty & stale entries
+        let pruned = mem.prune_stale(v2);
+        assert_eq!(pruned, 1);
+        assert_eq!(mem.len(), 1);
+    }
 
     #[test]
     fn paged_radix_and_frozen_kv() {

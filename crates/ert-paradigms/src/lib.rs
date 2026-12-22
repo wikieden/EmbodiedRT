@@ -12,11 +12,13 @@ pub use adapter::{
     ObservationFrame, ParadigmKind,
 };
 pub use adapters::{
-    ActEdgeAdapter, ActEdgeFallbackRunner, BimanualActionStep, CosmosPolicyAdapter,
-    CosmosPolicyStepOutput, CosmosPolicyWamRunner, DreamZeroAdapter, DreamZeroStepOutput,
-    DreamZeroWamRunner, Groot2Adapter, Groot2Day1Runner, GrootN17Adapter, Motus2Adapter,
-    Motus2ExpertMask, Motus2StepOutput, Motus2WamRunner, OpenVlaOftAdapter, Pi05Adapter,
-    Pi0FastAdapter, SmolVlaAdapter, SpeculativeArVlaRunner, SpeculativeDecodeOutput,
+    ActEdgeAdapter, ActEdgeFallbackRunner, BimanualActionStep, CameraCalibration,
+    CosmosPolicyAdapter, CosmosPolicyStepOutput, CosmosPolicyWamRunner, DreamZeroAdapter,
+    DreamZeroStepOutput, DreamZeroWamRunner, FastRuaAdapter, Groot2Adapter, Groot2Day1Runner,
+    GrootN17Adapter, Motus2Adapter, Motus2ExpertMask, Motus2StepOutput, Motus2WamRunner,
+    NativeRuaAdapter, OpenRuaHybridAdapter, OpenVlaOftAdapter, Pi05Adapter, Pi0FastAdapter,
+    RuaProfile, RuaSpatialWorkspace, SmolVlaAdapter, SpeculativeArVlaRunner,
+    SpeculativeDecodeOutput, project_to_support_plane, triangulate_two_view,
 };
 pub use config::{
     ConfigError, ConfigOverrides, JsonValue, ModelCapabilities, ModelSpec, PrecisionDtype,

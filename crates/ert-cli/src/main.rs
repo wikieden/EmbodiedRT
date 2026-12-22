@@ -2,13 +2,19 @@
 use std::path::Path;
 
 use ert_bus::{ShmCameraRing, validate_cross_chip_bandwidth};
-use ert_orchestrator::default_thor_groot2_isaac_plan;
-use ert_paradigms::{ConfigOverrides, FlowActionExpertRunner, ModelRegistry, SafetensorsArchive};
+use ert_orchestrator::{default_thor_fast_rua_hybrid_plan, default_thor_groot2_isaac_plan};
+use ert_paradigms::{
+    CameraCalibration, ConfigOverrides, FlowActionExpertRunner, ModelRegistry, RuaProfile,
+    RuaSpatialWorkspace, SafetensorsArchive,
+};
 use ert_parity::{
     RlGateThresholds, audit_layer_stack, check_layer_parity, evaluate_gaussian_action_policy_rl_gate,
     evaluate_rl_logprob_trajectory, rl_mismatch_ratio,
 };
-use ert_realtime::{AsyncRtcQueue, MultiDofRtcQueue, TelemetryRing, TickTelemetry};
+use ert_realtime::{
+    AsyncRtcQueue, GuardThresholds, GuardedSubgoalExecutor, MultiDofRtcQueue, SensorFeedback,
+    SubgoalPrimitive, TelemetryRing, TickTelemetry,
+};
 
 fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_else(|| "demo".to_string());
@@ -256,11 +262,68 @@ fn main() {
                 p.decoupled_cadence
             );
         }
+        "rua" => {
+            println!(
+                "=== EmbodiedRT v{} Robot-Use Agent (Fast-RUA / Native-RUA / OpenRUA-Hybrid) Demo ===",
+                env!("CARGO_PKG_VERSION")
+            );
+            // 1. Two-view RGB 2D->3D anchor triangulation (Native-RUA / Fast-RUA)
+            let r_down = [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]];
+            let cam1 = CameraCalibration {
+                fx: 600.0, fy: 600.0, cx: 320.0, cy: 240.0,
+                cam_pos_world: [-0.25, 0.0, 1.0], r_cam_to_world: r_down,
+            };
+            let cam2 = CameraCalibration {
+                fx: 600.0, fy: 600.0, cx: 320.0, cy: 240.0,
+                cam_pos_world: [0.25, 0.0, 1.0], r_cam_to_world: r_down,
+            };
+            let gt = [0.12_f32, -0.08, 0.15];
+            let uv1 = cam1.project_world_to_pixel(gt).unwrap();
+            let uv2 = cam2.project_world_to_pixel(gt).unwrap();
+            let mut ws = RuaSpatialWorkspace::new(RuaProfile::FastRuaTools, 2.0);
+            let anchor = ws.ground_anchor_two_view("red_cup", &cam1, uv1, &cam2, uv2).unwrap();
+            println!(
+                "1. 3D Anchor   : red_cup -> ({:.3}, {:.3}, {:.3}) m | reproj_err={:.4} px | state_v={}",
+                anchor.position_m[0], anchor.position_m[1], anchor.position_m[2],
+                anchor.reprojection_err_px, anchor.state_version
+            );
+
+            // 2. Guarded Subgoal Execution + Slip Recovery + Hybrid 50 Hz VLA Handoff
+            let mut exec = GuardedSubgoalExecutor::new(GuardThresholds::default());
+            let target = ws.resolve_relative_target("red_cup", [0.0, 0.0, 0.08]).unwrap();
+            let r_move = exec.execute(
+                &SubgoalPrimitive::MoveRelative { anchor_id: "red_cup".into(), offset_m: [0.0, 0.0, 0.08] },
+                SensorFeedback { contact_force_n: 3.0, slip_mm: 0.1, gripper_width_mm: 40.0, elapsed_ms: 42.0, ee_pos_m: target },
+                ws.memory.current_version(),
+            );
+            let r_slip = exec.execute(
+                &SubgoalPrimitive::Grasp { target_force_n: 12.0 },
+                SensorFeedback { contact_force_n: 8.0, slip_mm: 5.5, gripper_width_mm: 28.0, elapsed_ms: 55.0, ee_pos_m: target },
+                ws.memory.current_version(),
+            );
+            if r_slip.requires_regrounding {
+                ws.memory.mark_dirty("red_cup");
+            }
+            let r_vla = exec.execute(
+                &SubgoalPrimitive::DelegateVla { policy_key: "SmolVLA".into(), horizon_steps: 50 },
+                SensorFeedback { contact_force_n: 4.0, slip_mm: 0.0, gripper_width_mm: 28.0, elapsed_ms: 12.9, ee_pos_m: target },
+                ws.memory.current_version(),
+            );
+            println!("2. GuardedMove : status={:?} | target=({:.2}, {:.2}, {:.2})", r_move.status, target[0], target[1], target[2]);
+            println!("3. SlipGuard   : status={:?} | reground={} | anchor_valid_now={}", r_slip.status, r_slip.requires_regrounding, ws.memory.get_valid_anchor("red_cup").is_some());
+            println!("4. HybridVLA   : status={:?} | {}", r_vla.status, r_vla.diagnostic);
+
+            // 3. Thor Fast-RUA + 50 Hz VLA Heterogeneous Placement
+            println!("5. Thor Plan   :");
+            for s in default_thor_fast_rua_hybrid_plan() {
+                println!("   {:<36} | {:<14?} | {:?}", s.name, s.tier, s.target);
+            }
+        }
         "soak" => {
             let ticks: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(200);
             run_soak_validation(ticks);
         }
-        _ => println!("Usage: embodiedrt [demo | audit | plan | models | resolve <dir|arch> [--override k=v] | soak [ticks] | inspect <safetensors>]"),
+        _ => println!("Usage: embodiedrt [demo | audit | plan | models | resolve <dir|arch> [--override k=v] | rua | soak [ticks] | inspect <safetensors>]"),
     }
 }
 

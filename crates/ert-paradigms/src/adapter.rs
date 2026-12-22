@@ -10,6 +10,8 @@ pub enum ParadigmKind {
     AutoregressiveVla,
     VideoWam,
     EdgeSmall,
+    /// 5th Paradigm: Robot-Use Agent (Fast-RUA, Native-RUA, OpenRUA-Hybrid).
+    RobotUseAgent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

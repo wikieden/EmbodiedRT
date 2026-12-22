@@ -2,6 +2,12 @@
 //! three-state watchdog FSM (CloudEdgeNormal <-> LocalFallback -> SafeDampedStop),
 //! and zero-allocation TelemetryRing profiler.
 
+pub mod rua_guard;
+pub use rua_guard::{
+    ExecutionReceipt, GuardThresholds, GuardedSubgoalExecutor, ReceiptStatus, SensorFeedback,
+    SubgoalPrimitive,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailoverState {
     CloudEdgeNormal,

@@ -7,8 +7,9 @@ use std::path::Path;
 
 use crate::adapter::{CompiledExecutionPlan, EmbodiedOptimizer, ModelAdapter};
 use crate::adapters::{
-    ActEdgeAdapter, CosmosPolicyAdapter, DreamZeroAdapter, Groot2Adapter, GrootN17Adapter,
-    Motus2Adapter, OpenVlaOftAdapter, Pi05Adapter, Pi0FastAdapter, SmolVlaAdapter,
+    ActEdgeAdapter, CosmosPolicyAdapter, DreamZeroAdapter, FastRuaAdapter, Groot2Adapter,
+    GrootN17Adapter, Motus2Adapter, NativeRuaAdapter, OpenRuaHybridAdapter, OpenVlaOftAdapter,
+    Pi05Adapter, Pi0FastAdapter, SmolVlaAdapter,
 };
 use crate::config::{
     ConfigError, ConfigOverrides, JsonValue, ModelCapabilities, ModelSpec, PrecisionDtype,
@@ -139,6 +140,27 @@ impl ModelRegistry {
             static_model_id: "dreamzero/dreamzero-wan-14b",
             arch_aliases: &["dreamzero", "wandit", "wan2.1-14b"],
             default_spec: dreamzero_default_spec,
+            hydrate_from_json: hydrate_common_json,
+        });
+        reg.register(ModelRegistration {
+            canonical_key: "Fast-RUA",
+            static_model_id: "roboterax/Fast-RUA-Qwen",
+            arch_aliases: &["fast-rua", "fast_rua", "fastrua", "roboterax/fast-rua"],
+            default_spec: fast_rua_default_spec,
+            hydrate_from_json: hydrate_common_json,
+        });
+        reg.register(ModelRegistration {
+            canonical_key: "Native-RUA-9B",
+            static_model_id: "Good-Fellow/NativeRUA-9B-RoboDojo",
+            arch_aliases: &["native-rua", "native_rua", "nativerua", "nativerua-9b"],
+            default_spec: native_rua_default_spec,
+            hydrate_from_json: hydrate_common_json,
+        });
+        reg.register(ModelRegistration {
+            canonical_key: "OpenRUA-Hybrid",
+            static_model_id: "Open-RUA/uni-robot-agent-hybrid",
+            arch_aliases: &["openrua", "open-rua", "uni-robot-agent", "openrua-hybrid"],
+            default_spec: openrua_hybrid_default_spec,
             hydrate_from_json: hydrate_common_json,
         });
         reg
@@ -589,6 +611,79 @@ fn dreamzero_default_spec() -> ModelSpec {
     )
 }
 
+fn fast_rua_default_spec() -> ModelSpec {
+    let adapter = FastRuaAdapter::qwen_realtime();
+    ModelSpec::from_manifest(
+        "Fast-RUA",
+        adapter.manifest(),
+        ModelCapabilities {
+            multi_camera: true,
+            block_quant_mxfp8: true,
+            block_quant_nvfp4: true,
+            speculative_ar: true,
+            ..Default::default()
+        },
+        QuantPolicy::boundary_protected(
+            PrecisionDtype::Mxfp8Vec32,
+            2,
+            2,
+            &["lm_head", "embed_tokens", "visual", "norm"],
+        ),
+        WeightMap::with_prefix("expert.", "model.layers.")
+            .add_packed("qkv_proj", &["q_proj", "k_proj", "v_proj"])
+            .add_packed("gate_up_proj", &["gate_proj", "up_proj"]),
+    )
+}
+
+fn native_rua_default_spec() -> ModelSpec {
+    let adapter = NativeRuaAdapter::qwen35_9b();
+    ModelSpec::from_manifest(
+        "Native-RUA-9B",
+        adapter.manifest(),
+        ModelCapabilities {
+            multi_camera: true,
+            block_quant_mxfp8: true,
+            block_quant_nvfp4: true,
+            speculative_ar: true,
+            ..Default::default()
+        },
+        QuantPolicy::boundary_protected(
+            PrecisionDtype::Mxfp8Vec32,
+            2,
+            2,
+            &["lm_head", "embed_tokens", "visual", "norm"],
+        ),
+        WeightMap::with_prefix("expert.", "model.layers.")
+            .add_packed("qkv_proj", &["q_proj", "k_proj", "v_proj"])
+            .add_packed("gate_up_proj", &["gate_proj", "up_proj"]),
+    )
+}
+
+fn openrua_hybrid_default_spec() -> ModelSpec {
+    let adapter = OpenRuaHybridAdapter::hybrid_vla();
+    ModelSpec::from_manifest(
+        "OpenRUA-Hybrid",
+        adapter.manifest(),
+        ModelCapabilities {
+            frozen_kv: true,
+            multi_camera: true,
+            cuda_graph_ode: true,
+            block_quant_mxfp8: true,
+            block_quant_nvfp4: true,
+            ..Default::default()
+        },
+        QuantPolicy::boundary_protected(
+            PrecisionDtype::Fp8E4m3,
+            2,
+            2,
+            &["action_out_proj", "lm_head", "norm"],
+        ),
+        WeightMap::with_prefix("expert.", "model.vlm_with_expert.lm_expert.")
+            .add_packed("qkv_proj", &["q_proj", "k_proj", "v_proj"])
+            .add_packed("gate_up_proj", &["gate_proj", "up_proj"]),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -596,7 +691,7 @@ mod tests {
     #[test]
     fn registry_resolves_all_builtin_models_and_overrides() {
         let reg = ModelRegistry::builtin();
-        assert_eq!(reg.list().len(), 10);
+        assert_eq!(reg.list().len(), 13);
 
         // 1. Resolve from realistic LeRobot SmolVLA config.json + --override
         let smolvla_json = r#"{
