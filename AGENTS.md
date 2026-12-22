@@ -52,3 +52,10 @@ cargo run -p ert-cli -- plan
 ```
 
 When adding a new kernel, KV policy, or paradigm, include unit tests covering both the nominal path and the failure/boundary condition (e.g., parity drift rejection, cache miss vs. hit, watchdog timeout, or pool exhaustion).
+
+## Release Notes & Changelog Standard
+
+Every version entry in `CHANGELOG.md` and every GitHub Release note MUST explicitly explain for each optimization or architectural change:
+1. **Why**: The concrete bottleneck, failure mode, or hardware constraint that motivated the change.
+2. **Principle & Design Rationale**: How the optimization works at the numerical/systems level and why the chosen trade-off beats alternatives.
+3. **Verified Evidence**: Measured before/after numbers with explicit precision labels (`BF16`, `FP8-E4M3`, `MXFP8-VEC32`, `NVFP4-VEC16`) and hardware platform (`macOS` vs. `thor57` CUDA 13.2).

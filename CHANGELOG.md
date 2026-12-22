@@ -1,59 +1,101 @@
 # Changelog
 
-All notable changes to **EmbodiedRT** are documented in this file.
+All notable changes to **EmbodiedRT** are documented in this file.  
+Every release entry explicitly records **Why** each optimization was introduced, the underlying **Principle & Design Rationale**, and **Verified Hardware Evidence**.
+
+---
+
+## [Unreleased · `rua` branch] - 2026-12-22
+
+**5th Paradigm: Robot-Use Agents (`ParadigmKind::RobotUseAgent`)**, Blackwell 4-Bit `NVFP4-MLP / BF16-Attn` Pareto quantization, native `Qwen3.5` & `Qwen4-MoE` real-weight CUDA engines, and RUA closed-loop simulation.
+
+### 1. 5th Paradigm: `RobotUseAgent` (Fast-RUA, Native-RUA-9B, OpenRUA-Hybrid)
+- **Why**: Short-horizon VLAs fail on long-horizon planning, dynamic object shifts, and grasp-slip recovery, while existing Python RUA harnesses (`uni-robot-agent`, `Native-RUA`, `Fast-RUA`) suffer from GIL jitter, slow 2D→3D geometry glue, and lack hardware safety watchdogs or 50 Hz VLA handoff.
+- **Principle & Design Rationale**:
+  - **2D→3D Spatial Grounding (`ert-paradigms/src/adapters/rua.rs`)**: Pure-Rust pinhole camera projection, closed-form two-view ray triangulation (`triangulate_two_view`), and support-plane projection with pixel reprojection-error gating (`<= 2.0 px`) lift RGB detections into metric 3D anchors in microseconds with zero depth camera or OpenCV dependency.
+  - **State-Versioned Episodic Memory (`ert-kv::StateVersionedMemory`)**: Assigns monotonically increasing `state_version` tags to 3D anchors so unchanged scene geometry stays cached across turns while grasp slips or contact stalls trigger targeted `mark_dirty()` invalidation instead of KV context bloat.
+  - **Guarded Subgoal Executor (`ert-realtime::GuardedSubgoalExecutor`)**: Wraps macro-actions (`MoveRelative`, `Grasp`, `Hold`, `Segment3d`, `DelegateVla`) with real-time contact-force, slip, empty-grasp, and `300 ms` watchdog checks, returning structured `ExecutionReceipt`s (`SafeDampedStop` + `requires_regrounding`) and supporting seamless handoff to P0 50 Hz VLAs (`SmolVLA` / `GR00T-N1.7`).
+  - **GIL-Free Python Bridge (`ert-py` + `examples/rua_sim_closed_loop.py`)**: Exposes `embodiedrt.RuaRuntime` and `embodiedrt.resolve_model` so Python RUA frameworks plug directly into the deterministic Rust runtime.
+- **Verified Evidence**:
+  - `ert-cli rua-sim 20` (macOS & Thor): `20/20 (100%)` episode success, `10/10` slip/stall fault recoveries, `mean_reproj_err = 0.0000 px`, `p99 = 5 µs`.
+
+### 2. Pareto Mixed-Precision Calibration: `NVFP4-MLP / BF16-Attn` & `MXFP8-MLP / BF16-Attn`
+- **Why**: Uniform 4-bit (`NVFP4-Mix`) and uniform 8-bit (`MXFP8-Mix`) quantization across all layers of 32–40 layer Qwen3.5/Qwen4 RUA backbones dropped output `SNR` to `12–25 dB`, failing EmbodiedRT's strict `SNR ≥ 30 dB` & `Cosine ≥ 0.999` train–infer parity gate.
+- **Principle & Design Rationale**:
+  - **Asymmetry between Bandwidth and Numerical Sensitivity**: In Qwen3.5/Qwen4, SwiGLU MLPs (`gate_proj`, `up_proj`, `down_proj`) account for **~70%–75% of weights and LPDDR5X bandwidth** on `B=1` decode, yet are token-independent and highly resilient to block-scaled 4-bit/8-bit quantization. Conversely, **Attention projections (`q/k/v/o_proj`, `in_proj_qkv/z/out_proj`)** represent only **~25%–30% of weights** but amplify quantization noise exponentially through `Softmax` and recurrent `linear_attention` state updates.
+  - **Boundary-Layer & Router Protection**: Keeping Attention + MoE Router (`mlp.gate`) + first/last 2 layers in `BF16` while quantizing heavy MLPs/Experts to Blackwell `NVFP4` (`VEC16_UE4M3`) or `MXFP8` (`VEC32_UE8M0`) captures the bulk of `B=1` memory-bandwidth speedup while raising `SNR` by **`+11.5 to +20 dB`**.
+  - **On-Device `bf16_to_nvfp4_vec16_kernel` (`ert-kernels`) + Fused `GateUp` / `AddRMSNorm` + Shared-Input Quant Reuse + 8-Thread Parallel Quantization**: Eliminates host sync inside `CudaGraph`, fuses `gate_proj + up_proj` + `swiglu_packed` and `Add + RMSNorm`, reuses quantized `h_norm` across `qkv/z` and `q/k/v`, and cuts multi-GB quantization load time by **1.7×–2.3×**.
+  - **Parity Gate Bug Catch**: Live `SNR` auditing caught and fixed an IEEE FP8 E4M3 `e4 == 15` clamping bug (`[256, 448]` clamped to `448`), immediately restoring `+18 dB` on `MXFP8`.
+- **Verified Evidence (Jetson Thor `thor57`, CUDA 13.2, 1-tok Decode + `CudaGraph`)**:
+  - **`Fast-RUA-4B-SFT` (`32L H=2560`)**: `NVFP4-MLP/BF16-Attn` hits **`24.13 ms` (`41.4 tok/s`, 32-tok `~772 ms`)** at **`SNR = 36.40 dB, Cosine = 0.999885` (PASS)**; `MXFP8-MLP/BF16-Attn` hits `43.73 dB` (PASS); peak `NVFP4-Mix` reaches `15.36 ms` (`65.1 tok/s`).
+  - **`Fast-RUA-9B-SFT` (`32L H=4096`)**: `NVFP4-MLP/BF16-Attn` hits **`33.27 ms` (`30.1 tok/s`, `1.67×` vs `BF16`, faster than 8-bit `MXFP8-Mix` `34.45 ms`)** at **`SNR = 35.41 dB, Cosine = 0.999856` (PASS)**; peak `NVFP4-Mix` reaches `28.99 ms` (`34.5 tok/s`, sub-second `~928 ms`).
+  - **`Fast-RUA-27B-RL` (`64L H=5120`, 2 shards `55.6 GB`)**: `BF16` OOMs at layer 57/64 on Thor Unified RAM; `MXFP8-Mix` runs cleanly at `113.86 ms` (`8.8 tok/s`); `NVFP4-Mix` cuts weights to `~14 GB` and accelerates to **`68.41 ms` (`14.6 tok/s`, `1.67×` vs `MXFP8`, load `171s → 81.8s`)**.
+
+### 3. MoE 35B-A3B (`Qwen3.5-35B-A3B` & `Fast-RUA-Qwen4-35B-A3B-SFT`) Real-Weight CUDA Engine
+- **Why**: Dense 27B models are bandwidth-limited (`8.8–14.6 tok/s`) on Jetson Thor's LPDDR5X (`273 GB/s`), whereas sparse MoE models (`35B-A3B`, 256 experts, Top-8 active ≈ 3B active params) decouple model capacity from per-token memory traffic.
+- **Principle & Design Rationale**:
+  - `FastRuaMoe35BCuda` auto-detects both `qwen3_5` (packed 3D expert tensors) and `qwen4_moe` (`attn/mlp_hyper_connection.hc_norm` + unpacked per-expert `mlp.experts.{0..255}.*`), keeps the MoE router in `BF16`, and streams only the active experts on unpacked `qwen4_moe` checkpoints (avoiding reading 248 inactive experts from disk).
+- **Verified Evidence (Jetson Thor `thor57`, CUDA 13.2)**:
+  - **`Qwen3.5-35B-A3B` (`71.9 GB`, 14 shards)**: `NVFP4-MLP/BF16-Attn` passes gate at **`23.67 ms` (`42.2 tok/s`, `SNR = 31.27 dB, Cos = 0.9996`)**; `MXFP8-MLP/BF16-Attn` hits **`40.16 dB`** (`25.79 ms`); peak `NVFP4-Mix` reaches **`15.11 ms` (`66.2 tok/s`, `p99 15.37 ms`, 32-tok `~483 ms`)**.
+  - **`Fast-RUA-Qwen4-35B-A3B-SFT` (`111.9 GB`, 3 shards)**: Unpacked expert streaming loads in just **`3.76 s` (`BF16`) / `5.48 s` (`MXFP8`)** (`10×` faster than packed 3D tensors); `MXFP8-MLP/BF16-Attn` passes gate at **`25.73 ms` (`38.9 tok/s`, `SNR = 32.91 dB, Cos = 0.999744`)**; peak `NVFP4-Mix` reaches **`15.04 ms` (`66.5 tok/s`)**.
+
+---
 
 ## [0.2.1] - 2026-12-22
 
-Multi-model **vLLM/SGLang-style `ModelRegistry` & declarative `config.json` auto-discovery** in zero-dependency pure Rust:
+Multi-model **vLLM/SGLang-style `ModelRegistry` & declarative `config.json` auto-discovery** in zero-dependency pure Rust.
+
+### Why & Design Rationale
+- **Problem**: Embodied AI checkpoints (LeRobot `SmolVLA` / `π0.5`, NVIDIA `GR00T N1.7` / `Cosmos-Policy`, Motus `Motubrain 2.0`) have highly fragmented `config.json` schemas, weight prefixes, and layer-sensitivity profiles. Hardcoding per-model branches inside executors or CLI commands does not scale.
+- **Principle (Adapted from vLLM & SGLang)**: Separate **(1) raw checkpoint parsing (`JsonValue` + `ConfigOverrides`)**, **(2) architecture discovery (`ModelRegistry` with out-of-tree `register()`)**, **(3) prefix-aware mixed-precision policy (`QuantPolicy`)**, and **(4) weight remapping/packing (`WeightMap`)** into startup-only pure-Rust layers—leaving the 50 Hz `CudaGraph` hot loop completely untouched (**zero regression** verified on `thor57`).
 
 ### Highlights
-- **Normalized `ModelSpec` & Zero-Dependency `config.json` Parser (`crates/ert-paradigms/src/config.rs`)**:
-  - Lightweight pure-Rust JSON AST parser extracts architecture keys (`architectures`, `model_type`, `type`, `policy_type`) and nested dimensions (`action_horizon`, `chunk_size`, `action_dim`, `num_steps`, `action_head_cfg.*`, `expert_config.*`) directly from Hugging Face / LeRobot / NVIDIA / Motus checkpoints with zero external crate dependencies.
-  - **`ConfigOverrides` (`--override key=val`)**: Runtime overrides for `precision` (`fp32|bf16|fp16|fp8|mxfp8|nvfp4`), `boundary_bf16`, `ignore`, `ode_steps`, `horizon`, `action_dim`, `arch`, etc., with invariant validation.
-  - **Prefix-Aware `QuantPolicy`**: Resolves per-layer precision from `default_dtype`, `boundary_bf16_first/last`, and wildcard `ignore_patterns` (`action_out_proj`, `adarms`, `norm`).
-  - **Declarative `WeightMap`**: Combines checkpoint prefix remapping (`prefix_renames`) with SGLang-style `packed_modules` (`qkv_proj -> [q_proj, k_proj, v_proj]`, `gate_up_proj -> [gate_proj, up_proj]`).
-- **Central `ModelRegistry` with Out-of-Tree Plugin Support (`crates/ert-paradigms/src/registry.rs`)**:
-  - Pre-registers all 10 built-in embodied architectures (`SmolVLA`, `GR00T-N1.7`, `pi0.5`, `Cosmos-Policy`, `Motus-2.0`, `GR00T-2`, `OpenVLA-OFT`, `pi0-FAST`, `ACT`, `DreamZero`) and supports out-of-tree custom models via `ModelRegistry::register(...)`.
-  - Verified live on `thor57` against real checkpoint directories (`smolvla_base`, `pi05_base`, `cosmos_policy`, `motubrain2_nano`).
-- **New `embodiedrt` CLI Commands (`crates/ert-cli/src/main.rs`)**:
-  - `embodiedrt models`: Lists all registered embodied architectures, paradigms, default quantization policies, KV modes, and horizons.
-  - `embodiedrt resolve <checkpoint_dir_or_arch> [--override key=val ...]`: Auto-discovers a checkpoint directory or architecture alias, applies overrides, and prints the normalized `ModelSpec`, `QuantPolicy`, `WeightMap`, and `CompiledExecutionPlan`.
+- **Normalized `ModelSpec` & Zero-Dependency `config.json` Parser (`crates/ert-paradigms/src/config.rs`)**: Extracts architecture keys and nested dimensions (`action_horizon`, `chunk_size`, `action_dim`, `num_steps`, `text_config.*`, `action_head_cfg.*`, `expert_config.*`) with zero external crate dependencies; supports `--override key=val` (`precision`, `boundary_bf16`, `ignore`, `ode_steps`, `horizon`, `arch`).
+- **Central `ModelRegistry` (`crates/ert-paradigms/src/registry.rs`)**: Pre-registers all built-in embodied architectures (`SmolVLA`, `GR00T-N1.7`, `pi0.5`, `Cosmos-Policy`, `Motus-2.0`, `GR00T-2`, `OpenVLA-OFT`, `pi0-FAST`, `ACT`, `DreamZero`) + out-of-tree `register()`.
+- **CLI Commands (`crates/ert-cli/src/main.rs`)**: `embodiedrt models` and `embodiedrt resolve <checkpoint_dir_or_arch> [--override key=val ...]`.
+- **Zero-Regression Verification (`thor57`, CUDA 13.2)**: All 5 real-weight VLA/WAM models, `NVFP4` GEMM, `ACT` fallback (`0.13 ms`), and M3.2 50 Hz soak (`+3.0%` p99 jitter, `0` allocs) verified with zero latency regression.
+
+---
 
 ## [0.2.0] - 2026-12-22
 
-Major Blackwell performance & memory release: **3×–31× Unified RAM reduction** via streaming Safetensors loading, native **4-bit Blackwell `NVFP4` (`CUDA_R_4F_E2M1`, `VEC16_UE4M3`)** Tensor Core GEMM (**2.25× speedup over `BF16`**), and boundary-protected `MXFP8-Mixed` tuning.
+Major Blackwell performance & memory release: **2.7×–31.5× Unified RAM reduction** via streaming Safetensors loading, native **4-bit Blackwell `NVFP4` (`CUDA_R_4F_E2M1`, `VEC16_UE4M3`)** Tensor Core GEMM (**2.25× speedup over `BF16`**), and boundary-protected `MXFP8-Mixed` tuning.
 
-### Highlights
-- **Streaming `SafetensorsArchive` Weight Loader (`ert-paradigms`)**:
-  - Parses only the ~64 KB JSON header on `from_file` and streams individual tensors on demand (with zero-conversion `BF16` fast path), eliminating full multi-GB checkpoint residency in Unified RAM.
-  - Verified live on Jetson Thor (`thor57`, `tegrastats`):
-    - `GR00T N1.7-3B`: Unified RAM Δ **`+7,015 MB → +477 MB` (`14.7×` lower, `2.6×` smaller than TensorRT `+1,243 MB`)**, board power `VIN = 39.3 W`, **`Perf/Watt = 1.00 Hz/W` (`2.08×` TensorRT `0.48 Hz/W`)**.
-    - `Motubrain 2.0 Nano`: Unified RAM Δ **`+16,073 MB → +511 MB` (`31.5×` lower)**, cold load `8.33s → 5.93s`.
-    - `Cosmos-Policy-2B`: Unified RAM Δ **`+4,002 MB → +471 MB` (`8.5×` lower)**.
-    - `π0.5 18L`: Unified RAM Δ **`+2,241 MB → +662 MB` (`3.4×` lower)**.
-    - `SmolVLA 16L`: Unified RAM Δ **`+1,402 MB → +518 MB` (`2.7×` lower)**.
-- **Native Blackwell 4-Bit `NVFP4` (`VEC16_UE4M3`) GEMM (`ert-tensor`)**:
-  - Implemented `CudaRuntime::linear_nvfp4_vec16` using CUDA 13.2 `CUDA_R_4F_E2M1 = 33` + `CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3 = 1` with 128×4 swizzled scales and two-level global×block scaling.
-  - Verified on `thor57` (`128× [64, 1536]×[6144, 1536]^T`): **`2.25×` speedup over `BF16`** (`1.00 ms` vs `2.25 ms`, `SNR = 21.27 dB`).
-- **Boundary-Protected `MXFP8-Mixed` (`Motubrain 2.0 Nano`)**:
-  - Keeps first 2 and last 2 MoT Action Expert blocks in `BF16` and middle 22 blocks in native Blackwell `MXFP8-VEC32` (`p50 = 76.26 ms`, `SNR = 28.01 dB`, `Cosine = 0.999212`).
+### 1. Streaming `SafetensorsArchive` Weight Loader (`ert-paradigms/src/weights.rs`)
+- **Why**: In `v0.1.0`, `std::fs::read` loaded entire multi-component `.safetensors` files (`6.5 GB` for `GR00T N1.7`, `16.68 GB` for `Motubrain 2.0 Nano`) into Jetson Thor's Unified RAM before uploading only the Action Expert tensors, inflating steady-state RAM Δ to `+7–16 GB` and wasting memory bandwidth/power.
+- **Principle & Design Rationale**: Parse only the `~64 KB` JSON header via a zero-dependency streaming parser (`parse_safetensors_header_json`), then seek and read each requested tensor on demand (`File::seek` + `read_exact`) with a direct `BF16` upload fast path—dropping host buffers immediately after GPU transfer so unused VLM/video streams never touch RAM.
+- **Verified Evidence (`thor57`, live `tegrastats`)**:
+  - `GR00T N1.7-3B`: Unified RAM Δ **`+7,015 MB → +477 MB` (`14.7×` lower, `2.6×` smaller than TensorRT `+1,243 MB`)**, board power `VIN = 39.3 W`, **`Perf/Watt = 1.00 Hz/W` (`2.08×` TensorRT `0.48 Hz/W`)**.
+  - `Motubrain 2.0 Nano`: Unified RAM Δ **`+16,073 MB → +511 MB` (`31.5×` lower)**, cold load `8.33s → 5.93s`.
+  - `Cosmos-Policy-2B`: `+4,002 MB → +471 MB` (`8.5×` lower); `π0.5 18L`: `+2,241 MB → +662 MB` (`3.4×` lower); `SmolVLA 16L`: `+1,402 MB → +518 MB` (`2.7×` lower).
+
+### 2. Native Blackwell 4-Bit `NVFP4` (`VEC16_UE4M3`) GEMM (`ert-tensor/src/cuda.rs`)
+- **Why**: At robotic batch size `B=1`, Action Expert DiT & RUA models are strictly LPDDR5X memory-bandwidth-bound (`GPU Util 50%–56%`, `VDD_GPU 10–15 W`). Cutting weight size from 16-bit (`BF16`) / 8-bit (`FP8`) to 4-bit (`NVFP4`) halves memory traffic again.
+- **Principle & Design Rationale**: Uses Blackwell's native `cublasLt` `CUDA_R_4F_E2M1` + `CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3` with 128×4 swizzled per-16-element `UE4M3` block scales and a two-level `global_scale × block_scale` factor to preserve dynamic range in 4-bit representation.
+- **Verified Evidence (`thor57`)**: `128× [64, 1536]×[6144, 1536]^T` → **`2.25×` speedup over `BF16`** (`1.00 ms` vs `2.25 ms`, `SNR = 21.27 dB`).
+
+### 3. Boundary-Protected `MXFP8-Mixed` (`ert-paradigms/src/adapters/motus2.rs`)
+- **Why**: Uniform per-tensor FP8 on `Motubrain 2.0 Nano` suffered from `ReGLU` activation outliers (`SNR 27.37 dB`), while uniform `MXFP8` still saw boundary amplification in the entry/exit Action Expert blocks.
+- **Principle & Design Rationale**: Protects the first 2 and last 2 MoT Action Expert blocks (`l < 2 || l + 2 >= 26`) in `BF16` while running the middle 22 blocks in native Blackwell group-32 `MXFP8-VEC32` (`p50 = 76.26 ms`, `SNR = 28.01 dB`, `Cosine = 0.999212`).
+
+---
 
 ## [0.1.0] - 2026-12-20
 
 Initial public open-source release of **EmbodiedRT** — a Rust-first deterministic inference engine, runtime, and optimizer for embodied AI (VLA / WAM / multimodal robotics).
 
-### Highlights
-- **Pure-Rust Zero-Dependency Core**: 10-crate Rust 2024 workspace (`ert-tensor`, `ert-kernels`, `ert-kv`, `ert-parity`, `ert-bus`, `ert-trt-sys`, `ert-realtime`, `ert-orchestrator`, `ert-paradigms`, `ert-cli`) plus GIL-free Python bindings (`crates/ert-py`, `pyo3 0.24`), compiling offline on macOS and Linux with zero CMake, C++, or LLVM required by default.
-- **Cross-Platform GPU Backends**:
-  - macOS Apple Silicon: `CubeCL` (`cubecl-wgpu` → Metal) unified image preprocessing & FP32-accumulated norms (`SNR ≥ 88 dB`).
-  - NVIDIA Jetson Thor (`sm_110a`, CUDA 13.2): `cudarc` + NVRTC fused kernels, single-stream `CudaGraphPool`, `cublasLt` `BF16` / `FP8-E4M3` / native Blackwell group-32 **`MXFP8` (`VEC32_UE8M0`)**, and optional `--features tensorrt` (`ert-trt-sys` TensorRT 10 + DLA).
-- **Five Real Open-Source Checkpoints Verified on Jetson Thor (`thor57`)**:
+### Why & Design Rationale
+- **Problem**: Cloud LLM serving engines (`vLLM` / `SGLang`) optimize for high-batch token throughput rather than 20–50 Hz hard real-time control loops; static compilers (`TensorRT`) require 40–66s offline rebuilds, consume 1.5×–2× more board power on `FP16`, and cannot fold embodied ODE loops or enforce RL parity; Python stacks (`LeRobot` / PyTorch Eager) suffer from GIL/GC jitter (`3.3%` GPU util on `π0.5`) and `torch.compile` crashes on Blackwell `sm_110a`.
+- **Principle**: Build a zero-CMake, zero-GIL, zero-malloc pure-Rust runtime combining:
+  1. **Single-Stream `CudaGraphPool` + Static Memory Pool** (`ert-tensor`, `ert-kernels`) to eliminate CPU launch starvation at `B=1`;
+  2. **Unified Train–Infer Preprocessing & `ert-parity` Gates** (`SNR ≥ 30 dB`, `Cosine ≥ 0.999`, GRPO/PPO `KL < 1e-3`) to block silent numerical drift;
+  3. **Embodied-Native Real-Time Control** (`ert-realtime`, `ert-bus`, `ert-orchestrator`) enforcing $H \ge d + R + M$, `300 ms` watchdog failover (`CloudEdgeNormal ↔ LocalFallback → SafeDampedStop`), zero-copy `ShmCameraRing`, and P0–P2 MPS/DLA heterogeneous placement.
+
+### Highlights & Verified Evidence (Jetson Thor `thor57`, CUDA 13.2)
+- **Five Real Open-Source Checkpoints**:
   - `SmolVLA 16L`: **`12.74 ms`** (`FP8-Mixed`, SNR `30.01 dB`, `524 mJ/infer`, `-33%` energy vs. TensorRT `10.16.2`).
   - `GR00T N1.7-3B 32L DiT`: **`25.35 ms`** / `p99 25.81 ms` (`FP8-E4M3`, SNR `38.27 dB`, **14% faster** & **`-46%` energy** vs. TensorRT `10.16.2`).
   - `π0.5 18L Gemma-300M`: **`40.08 ms`** (`BF16`, SNR `37.54 dB`, **1.41× faster** & **`-37%` energy** vs. TensorRT `10.16.2`).
   - `Cosmos-Policy-LIBERO-Predict2-2B 28L`: **`54.47 ms`** (`FP8-Mixed`, SNR `30.00 dB`, **1.67× faster** than PyTorch CUDAGraph).
   - `Motubrain 2.0 Nano 26L`: **`73.05 ms`** (`MXFP8-VEC32`) / **`87.67 ms`** (`BF16`, SNR `43.01 dB`, faster than PyTorch CUDAGraph `93.17 ms`).
-- **All Four Embodied Paradigms Covered**: Flow Action Experts (`SmolVLA`, `GR00T N1.7`, `π0.5`), Video WAMs (`Cosmos-Policy`, `Motubrain 2.0 Nano`, `DreamZero`, `GR00T 2` Day-1 reserve), Autoregressive VLAs (`OpenVLA-OFT`, `π0-FAST`), and Edge Fallback (`ACT`, `0.41 ms` `p99` on Thor).
-- **Train–Infer & RL Parity Gates**: Automated layer-wise `SNR ≥ 30 dB` / `Cosine ≥ 0.999` stack audit and GRPO/PPO same-weight rollout-vs-trainer `KL < 1e-3` gate (`ert-parity`, `ert-cli audit`, `ert-py`).
-- **Deterministic Real-Time Control & Multi-Service Co-Location**: 50 Hz `MultiDofRtcQueue` + 300 ms watchdog FSM, zero-copy `ShmCameraRing` (`DropOldest`), `< 1 MB/s` cross-chip NPU guard, and `+1.6%` p99 jitter under 44,209 concurrent P2 GPU GEMMs on Thor.
-- **Reproducible Release Suite**: `benchmarks/README.md` (with live `tegrastats` CPU/GPU/RAM/power telemetry and bottleneck analysis), `benchmarks/run_thor_suite.sh`, `benchmarks/profile_thor_telemetry.py`, `docker/Dockerfile.jetson-thor`, `examples/python_quickstart.py`, and `.github/workflows/ci.yml`.
+- **Four Embodied Paradigms + Co-Located 50 Hz Soak**: Flow Action Experts, Video WAMs, Autoregressive VLAs (`OpenVLA-OFT`, `π0-FAST`), and Edge Fallback (`ACT`, `0.41 ms` `p99`), sustaining **`+1.6%` p99 jitter**, `0` dropped frames, and `0` runtime allocations alongside `44,209` concurrent P2 GPU GEMMs.
