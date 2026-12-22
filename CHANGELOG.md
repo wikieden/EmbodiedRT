@@ -2,6 +2,23 @@
 
 All notable changes to **EmbodiedRT** are documented in this file.
 
+## [0.2.1] - 2026-12-22
+
+Multi-model **vLLM/SGLang-style `ModelRegistry` & declarative `config.json` auto-discovery** in zero-dependency pure Rust:
+
+### Highlights
+- **Normalized `ModelSpec` & Zero-Dependency `config.json` Parser (`crates/ert-paradigms/src/config.rs`)**:
+  - Lightweight pure-Rust JSON AST parser extracts architecture keys (`architectures`, `model_type`, `type`, `policy_type`) and nested dimensions (`action_horizon`, `chunk_size`, `action_dim`, `num_steps`, `action_head_cfg.*`, `expert_config.*`) directly from Hugging Face / LeRobot / NVIDIA / Motus checkpoints with zero external crate dependencies.
+  - **`ConfigOverrides` (`--override key=val`)**: Runtime overrides for `precision` (`fp32|bf16|fp16|fp8|mxfp8|nvfp4`), `boundary_bf16`, `ignore`, `ode_steps`, `horizon`, `action_dim`, `arch`, etc., with invariant validation.
+  - **Prefix-Aware `QuantPolicy`**: Resolves per-layer precision from `default_dtype`, `boundary_bf16_first/last`, and wildcard `ignore_patterns` (`action_out_proj`, `adarms`, `norm`).
+  - **Declarative `WeightMap`**: Combines checkpoint prefix remapping (`prefix_renames`) with SGLang-style `packed_modules` (`qkv_proj -> [q_proj, k_proj, v_proj]`, `gate_up_proj -> [gate_proj, up_proj]`).
+- **Central `ModelRegistry` with Out-of-Tree Plugin Support (`crates/ert-paradigms/src/registry.rs`)**:
+  - Pre-registers all 10 built-in embodied architectures (`SmolVLA`, `GR00T-N1.7`, `pi0.5`, `Cosmos-Policy`, `Motus-2.0`, `GR00T-2`, `OpenVLA-OFT`, `pi0-FAST`, `ACT`, `DreamZero`) and supports out-of-tree custom models via `ModelRegistry::register(...)`.
+  - Verified live on `thor57` against real checkpoint directories (`smolvla_base`, `pi05_base`, `cosmos_policy`, `motubrain2_nano`).
+- **New `embodiedrt` CLI Commands (`crates/ert-cli/src/main.rs`)**:
+  - `embodiedrt models`: Lists all registered embodied architectures, paradigms, default quantization policies, KV modes, and horizons.
+  - `embodiedrt resolve <checkpoint_dir_or_arch> [--override key=val ...]`: Auto-discovers a checkpoint directory or architecture alias, applies overrides, and prints the normalized `ModelSpec`, `QuantPolicy`, `WeightMap`, and `CompiledExecutionPlan`.
+
 ## [0.2.0] - 2026-12-22
 
 Major Blackwell performance & memory release: **3×–31× Unified RAM reduction** via streaming Safetensors loading, native **4-bit Blackwell `NVFP4` (`CUDA_R_4F_E2M1`, `VEC16_UE4M3`)** Tensor Core GEMM (**2.25× speedup over `BF16`**), and boundary-protected `MXFP8-Mixed` tuning.

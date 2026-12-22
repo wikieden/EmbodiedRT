@@ -63,6 +63,8 @@ cargo test --workspace
 cargo run -p ert-cli -- demo
 cargo run -p ert-cli -- audit
 cargo run -p ert-cli -- plan
+cargo run -p ert-cli -- models
+cargo run -p ert-cli -- resolve gr00t_n1_7 --override precision=nvfp4 --override boundary_bf16=2
 cargo run -p ert-cli -- soak 200
 
 # Or pull the prebuilt multi-arch container from GHCR (amd64 & arm64)
@@ -130,13 +132,15 @@ Measured on **NVIDIA Jetson Thor** (`aarch64`, CUDA `13.2`, 120W) with **real op
 > - **Co-located 50 Hz Soak**: P0 `SmolVLA` running alongside `44,209` concurrent P2 GPU GEMMs sustains **`+1.6%` p99 jitter** (`14.34 → 14.57 ms`), `0` dropped frames, `0` runtime allocations; `ACT` edge fallback runs in **`0.41 ms` (`2440 Hz`)**.
 > - Full CPU/GPU/Unified-RAM/power telemetry, GRPO/PPO RL gate results, bottleneck analysis, and reproduction scripts are in [benchmarks/README.md](benchmarks/README.md).
 
-## Status (`v0.2.0` — Phase 0 → Phase 3 + Streaming RAM & Blackwell `NVFP4`)
+## Status (`v0.2.1` — Phase 0 → Phase 3 + Streaming RAM, Blackwell `NVFP4` & Multi-Model `ModelRegistry`)
 
 - **Phase 0–3 (`v0.1.0`, Done)**: Pure-Rust zero-dependency workspace, `CubeCL` Metal + `cudarc` NVRTC CUDA backends, `CudaGraphPool`, native Blackwell `FP8` & group-32 `MXFP8`, optional `ert-trt-sys` (TensorRT 10 + DLA), `ert-bus` zero-copy SHM ring, GRPO/PPO RL KL gate, real-weight `SmolVLA`, `GR00T N1.7-3B`, `π0.5`, `Cosmos-Policy-2B`, `Motubrain 2.0 Nano`, AR VLA (`OpenVLA-OFT`, `π0-FAST`), `ACT` fallback (`0.41 ms`), `DreamZero`, and co-located 50 Hz Thor soak (`+1.6%` p99 jitter).
 - **`v0.2.0` (Done)**:
   - **Streaming `SafetensorsArchive` (`ert-paradigms`)**: Zero-dependency streaming header parser + per-tensor seek/read cuts steady-state Unified RAM Δ by **2.7×–31.5×** (`GR00T N1.7` `+477 MB`, `2.6×` smaller than TensorRT, `2.08× Perf/W`; `Motubrain 2.0 Nano` `+16.1 GB → +511 MB`).
   - **Native Blackwell 4-Bit `NVFP4` (`ert-tensor`)**: Hardware `CUDA_R_4F_E2M1` + `VEC16_UE4M3` swizzled block-scaled GEMM verified on `thor57` at **`2.25×`** faster than `BF16`.
   - **Boundary-Protected `MXFP8-Mixed` (`Motubrain 2.0 Nano`)**: Protects first/last 2 MoT Action Expert blocks in `BF16` (`76.26 ms`, `Cos 0.9992`, `SNR 28.01 dB`).
+- **`v0.2.1` (Done)**:
+  - **vLLM/SGLang-Style `ModelRegistry` & Declarative Config (`ert-paradigms`)**: Zero-dependency `config.json` auto-discovery across all 10 built-in embodied architectures (+ out-of-tree `register()`), runtime `--override key=val` (`ConfigOverrides`), prefix-aware `QuantPolicy` (`BF16`/`FP8`/`MXFP8`/`NVFP4` + boundary protection + ignore patterns), `WeightMap` (`prefix_renames` + `packed_modules`), and `embodiedrt models` / `embodiedrt resolve` CLI commands.
 
 ## Future Roadmap (Post-v0.2.0)
 

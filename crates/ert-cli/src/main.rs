@@ -1,7 +1,9 @@
-//! `embodiedrt` CLI: demo | audit | plan | inspect <safetensors>
+//! `embodiedrt` CLI: demo | audit | plan | models | resolve | soak | inspect
+use std::path::Path;
+
 use ert_bus::{ShmCameraRing, validate_cross_chip_bandwidth};
 use ert_orchestrator::default_thor_groot2_isaac_plan;
-use ert_paradigms::{FlowActionExpertRunner, SafetensorsArchive};
+use ert_paradigms::{ConfigOverrides, FlowActionExpertRunner, ModelRegistry, SafetensorsArchive};
 use ert_parity::{
     RlGateThresholds, audit_layer_stack, check_layer_parity, evaluate_gaussian_action_policy_rl_gate,
     evaluate_rl_logprob_trajectory, rl_mismatch_ratio,
@@ -148,11 +150,117 @@ fn main() {
                 println!("  {:<64} | {:<4} | {:?}", m.name, m.dtype, m.shape);
             }
         }
+        "models" => {
+            let reg = ModelRegistry::builtin();
+            println!(
+                "=== EmbodiedRT v{} ModelRegistry ({} built-in architectures) ===",
+                env!("CARGO_PKG_VERSION"),
+                reg.list().len()
+            );
+            for entry in reg.list() {
+                let spec = (entry.default_spec)();
+                println!(
+                    "  {:<14} | {:<18} | {:<11} (bf16_ends={}/{}) | KV={:<7} | H={:<2} D={:<3} ODE={:<2} | {}",
+                    entry.canonical_key,
+                    format!("{:?}", spec.paradigm),
+                    spec.quant_policy.default_dtype,
+                    spec.quant_policy.boundary_bf16_first,
+                    spec.quant_policy.boundary_bf16_last,
+                    format!("{:?}", spec.kv_mode),
+                    spec.action_horizon,
+                    spec.action_dim,
+                    spec.ode_steps,
+                    entry.static_model_id,
+                );
+            }
+        }
+        "resolve" => {
+            let args: Vec<String> = std::env::args().collect();
+            let Some(target) = args.get(2) else {
+                eprintln!(
+                    "Usage: embodiedrt resolve <checkpoint_dir_or_arch> [--override key=val ...]"
+                );
+                std::process::exit(1);
+            };
+            let mut override_pairs = Vec::new();
+            let mut i = 3usize;
+            while i < args.len() {
+                if args[i] == "--override" || args[i] == "-o" {
+                    if let Some(pair) = args.get(i + 1) {
+                        override_pairs.push(pair.clone());
+                        i += 2;
+                        continue;
+                    }
+                } else if let Some(rest) = args[i].strip_prefix("--override=") {
+                    override_pairs.push(rest.to_string());
+                } else if args[i].contains('=') {
+                    override_pairs.push(args[i].clone());
+                }
+                i += 1;
+            }
+            let overrides = ConfigOverrides::parse_pairs(&override_pairs).unwrap_or_else(|e| {
+                eprintln!("Override error: {e}");
+                std::process::exit(1);
+            });
+            let reg = ModelRegistry::builtin();
+            let path = Path::new(target);
+            let resolved = if path.is_dir() {
+                reg.resolve_from_dir(path, &overrides, 256)
+            } else if path.is_file() {
+                let txt = std::fs::read_to_string(path).unwrap_or_else(|e| {
+                    eprintln!("Failed to read {target}: {e}");
+                    std::process::exit(1);
+                });
+                reg.resolve_from_json(&txt, Some(target), &overrides, 256)
+            } else {
+                reg.resolve_by_name(target, &overrides, 256)
+            }
+            .unwrap_or_else(|e| {
+                eprintln!("Resolve failed: {e}");
+                std::process::exit(1);
+            });
+
+            let s = &resolved.spec;
+            let p = &resolved.plan;
+            let mid_idx = s.expert_layers / 2;
+            let l0 = s.quant_policy.resolve_layer_dtype("expert.layers.0", Some(0), s.expert_layers);
+            let lmid = s.quant_policy.resolve_layer_dtype("expert.layers.mid", Some(mid_idx), s.expert_layers);
+            let llast = s.quant_policy.resolve_layer_dtype(
+                "expert.layers.last",
+                Some(s.expert_layers.saturating_sub(1)),
+                s.expert_layers,
+            );
+            println!("=== EmbodiedRT Resolved ModelSpec ({}) ===", s.arch_key);
+            println!("  matched_alias : {} -> {}", resolved.matched_alias, p.model_id);
+            println!("  paradigm      : {:?} | kv_mode={:?} | cuda_graph_ode={}", s.paradigm, s.kv_mode, p.cuda_graph_ode_eligible);
+            println!(
+                "  architecture  : layers={} hidden={} heads={}/{} | H={} D={} ode_steps={} | {}Hz/{}Hz",
+                s.expert_layers, s.expert_hidden, s.num_heads, s.num_kv_heads, s.action_horizon, s.action_dim, s.ode_steps, s.vlm_hz, s.control_hz
+            );
+            println!(
+                "  quant_policy  : default={} | boundary_bf16={}/{} | sample(L0={}, L{}={}, L{}={}) | ignore={:?}",
+                s.quant_policy.default_dtype,
+                s.quant_policy.boundary_bf16_first,
+                s.quant_policy.boundary_bf16_last,
+                l0, mid_idx, lmid, s.expert_layers.saturating_sub(1), llast,
+                s.quant_policy.ignore_patterns
+            );
+            println!(
+                "  weight_map    : prefixes={:?} | packed={:?}",
+                s.weight_map.prefix_renames, s.weight_map.packed_modules
+            );
+            println!(
+                "  memory_plan   : kv={:.2} MB | scratch={:.2} MB | decoupled_cadence={}",
+                p.estimated_kv_bytes as f64 / (1024.0 * 1024.0),
+                p.estimated_scratch_bytes as f64 / (1024.0 * 1024.0),
+                p.decoupled_cadence
+            );
+        }
         "soak" => {
             let ticks: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(200);
             run_soak_validation(ticks);
         }
-        _ => println!("Usage: embodiedrt [demo | audit | plan | soak [ticks] | inspect <safetensors>]"),
+        _ => println!("Usage: embodiedrt [demo | audit | plan | models | resolve <dir|arch> [--override k=v] | soak [ticks] | inspect <safetensors>]"),
     }
 }
 

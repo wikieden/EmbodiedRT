@@ -3,6 +3,8 @@
 
 pub mod adapter;
 pub mod adapters;
+pub mod config;
+pub mod registry;
 pub mod weights;
 
 pub use adapter::{
@@ -16,6 +18,11 @@ pub use adapters::{
     Motus2ExpertMask, Motus2StepOutput, Motus2WamRunner, OpenVlaOftAdapter, Pi05Adapter,
     Pi0FastAdapter, SmolVlaAdapter, SpeculativeArVlaRunner, SpeculativeDecodeOutput,
 };
+pub use config::{
+    ConfigError, ConfigOverrides, JsonValue, ModelCapabilities, ModelSpec, PrecisionDtype,
+    QuantPolicy, WeightMap,
+};
+pub use registry::{ModelRegistration, ModelRegistry, ResolvedModel};
 pub use weights::{SafetensorsArchive, ShardedSafetensors, TensorMeta, WeightError};
 
 use ert_kernels::{rmsnorm_fp32_acc, unified_preprocess_rgb_u8};

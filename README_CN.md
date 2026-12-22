@@ -68,6 +68,8 @@ cargo test --workspace
 cargo run -p ert-cli -- demo
 cargo run -p ert-cli -- audit
 cargo run -p ert-cli -- plan
+cargo run -p ert-cli -- models
+cargo run -p ert-cli -- resolve gr00t_n1_7 --override precision=nvfp4 --override boundary_bf16=2
 cargo run -p ert-cli -- soak 200
 
 # 或直接从 GHCR 拉取预构建多架构镜像（amd64 & arm64）
@@ -152,13 +154,15 @@ docker run --rm --network none --runtime=nvidia \
 
 ---
 
-## 当前状态（`v0.2.0` — Phase 0 → Phase 3 + 流式权重与 Blackwell `NVFP4`）
+## 当前状态（`v0.2.1` — Phase 0 → Phase 3 + 流式权重、Blackwell `NVFP4` 与多模型 `ModelRegistry`）
 
 - **Phase 0–3（`v0.1.0`，已完成）**：纯 Rust 零依赖工作区、`CubeCL` Metal + `cudarc` NVRTC 后端、`CudaGraphPool`、Blackwell 原生 `FP8` 与 Group-32 `MXFP8`、可选 `ert-trt-sys`（TensorRT 10 + DLA）、`ert-bus` 零拷贝 SHM 环、GRPO/PPO RL KL 门禁，以及真权重 `SmolVLA`、`GR00T N1.7-3B`、`π0.5`、`Cosmos-Policy-2B`、`Motubrain 2.0 Nano`、AR VLA（`OpenVLA-OFT`、`π0-FAST`）、`ACT` 边缘兜底（`0.41 ms`）、`DreamZero` 与 Thor 50 Hz 混部压测。
 - **`v0.2.0`（已完成）**：
   - **流式 `SafetensorsArchive`（`ert-paradigms`）**：零依赖流式 Header 解析 + 按 tensor seek/read 直传，统一内存 Δ 降低 **2.7×–31.5×**（`GR00T N1.7` `+477 MB`，比 TensorRT 小 `2.6×`，性能功耗比达 `2.08×`；`Motubrain 2.0 Nano` `+16.1 GB → +511 MB`）。
   - **原生 Blackwell 4-Bit `NVFP4`（`ert-tensor`）**：打通硬件 `CUDA_R_4F_E2M1` + `VEC16_UE4M3` 128×4 swizzled 块缩放 GEMM，`thor57` 实测较 `BF16` 快 **`2.25×`**。
   - **边界层保护 `MXFP8-Mixed`（`Motubrain 2.0 Nano`）**：首尾各 2 个 MoT Action Expert 块保 `BF16`（`76.26 ms`，`Cos 0.9992`，`SNR 28.01 dB`）。
+- **`v0.2.1`（已完成）**：
+  - **对标 vLLM/SGLang 的多模型 `ModelRegistry` 与声明式配置体系（`ert-paradigms`）**：零依赖 `config.json` 自动解析与 10 大具身架构注册（支持外部插件 `register()`）、运行时 `--override key=val` 覆盖（`ConfigOverrides`）、按前缀逐层生效的 `QuantPolicy`（`BF16`/`FP8`/`MXFP8`/`NVFP4` + 首尾层保护 + 排除列表）、`WeightMap`（前缀重命名 + `packed_modules` 融合映射）以及 `embodiedrt models` / `embodiedrt resolve` 命令。
 
 ---
 
