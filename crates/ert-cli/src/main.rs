@@ -319,11 +319,15 @@ fn main() {
                 println!("   {:<36} | {:<14?} | {:?}", s.name, s.tier, s.target);
             }
         }
+        "rua-sim" => {
+            let episodes: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(10);
+            run_rua_closed_loop_sim(episodes);
+        }
         "soak" => {
             let ticks: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(200);
             run_soak_validation(ticks);
         }
-        _ => println!("Usage: embodiedrt [demo | audit | plan | models | resolve <dir|arch> [--override k=v] | rua | soak [ticks] | inspect <safetensors>]"),
+        _ => println!("Usage: embodiedrt [demo | audit | plan | models | resolve <dir|arch> [--override k=v] | rua | rua-sim [episodes] | soak [ticks] | inspect <safetensors>]"),
     }
 }
 
@@ -371,6 +375,108 @@ fn run_soak_validation(ticks: usize) {
     assert_eq!(summary.max_runtime_allocs, 0);
 }
 
+fn run_rua_closed_loop_sim(episodes: usize) {
+    let r_down = [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]];
+    let cam1 = CameraCalibration {
+        fx: 600.0, fy: 600.0, cx: 320.0, cy: 240.0,
+        cam_pos_world: [-0.25, 0.0, 1.0], r_cam_to_world: r_down,
+    };
+    let cam2 = CameraCalibration {
+        fx: 600.0, fy: 600.0, cx: 320.0, cy: 240.0,
+        cam_pos_world: [0.25, 0.0, 1.0], r_cam_to_world: r_down,
+    };
+    let mut ws = RuaSpatialWorkspace::new(RuaProfile::OpenRuaHybrid, 2.0);
+    let mut exec = GuardedSubgoalExecutor::new(GuardThresholds::default());
+    let mut telemetry = TelemetryRing::<2048>::new();
+    let mut succeeded = 0usize;
+    let mut faults_injected = 0usize;
+    let mut faults_recovered = 0usize;
+    let mut total_reproj_err = 0.0_f64;
+    let mut groundings = 0usize;
+
+    for ep in 0..episodes {
+        let t0 = std::time::Instant::now();
+        let mut cup = [0.08 + 0.015 * ((ep % 5) as f32), -0.10 + 0.02 * ((ep % 4) as f32), 0.14];
+        let uv1 = cam1.project_world_to_pixel(cup).unwrap();
+        let uv2 = cam2.project_world_to_pixel(cup).unwrap();
+        let a = ws.ground_anchor_two_view("red_cup", &cam1, uv1, &cam2, uv2).unwrap();
+        total_reproj_err += a.reprojection_err_px as f64;
+        groundings += 1;
+
+        let hover = ws.resolve_relative_target("red_cup", [0.0, 0.0, 0.08]).unwrap();
+        let r_move = exec.execute(
+            &SubgoalPrimitive::MoveRelative { anchor_id: "red_cup".into(), offset_m: [0.0, 0.0, 0.08] },
+            SensorFeedback { contact_force_n: 3.0, slip_mm: 0.1, gripper_width_mm: 40.0, elapsed_ms: 32.0, ee_pos_m: hover },
+            ws.memory.current_version(),
+        );
+        assert_eq!(r_move.status, ert_realtime::ReceiptStatus::Succeeded);
+
+        // Inject periodic grasp slip (ep % 3 == 0) and contact stall (ep % 5 == 2)
+        let inject_slip = ep % 3 == 0;
+        let inject_stall = ep % 5 == 2;
+        if inject_slip || inject_stall {
+            faults_injected += 1;
+        }
+        let r_grasp = exec.execute(
+            &SubgoalPrimitive::Grasp { target_force_n: 12.0 },
+            SensorFeedback {
+                contact_force_n: if inject_stall { 32.0 } else { 6.0 },
+                slip_mm: if inject_slip { 5.2 } else { 0.1 },
+                gripper_width_mm: 28.0,
+                elapsed_ms: 40.0,
+                ee_pos_m: cup,
+            },
+            ws.memory.current_version(),
+        );
+        if r_grasp.requires_regrounding {
+            ws.memory.mark_dirty("red_cup");
+            assert!(ws.resolve_relative_target("red_cup", [0.0, 0.0, 0.05]).is_err());
+            // Object shifted 2 cm during disturbance -> re-ground & retry
+            cup[0] += 0.02;
+            let uv1_new = cam1.project_world_to_pixel(cup).unwrap();
+            let uv2_new = cam2.project_world_to_pixel(cup).unwrap();
+            let a2 = ws.ground_anchor_two_view("red_cup", &cam1, uv1_new, &cam2, uv2_new).unwrap();
+            total_reproj_err += a2.reprojection_err_px as f64;
+            groundings += 1;
+            let retry = exec.execute(
+                &SubgoalPrimitive::Grasp { target_force_n: 12.0 },
+                SensorFeedback { contact_force_n: 6.0, slip_mm: 0.1, gripper_width_mm: 28.0, elapsed_ms: 38.0, ee_pos_m: cup },
+                ws.memory.current_version(),
+            );
+            assert_eq!(retry.status, ert_realtime::ReceiptStatus::Succeeded);
+            faults_recovered += 1;
+        }
+
+        // OpenRUA-Hybrid handoff to 50 Hz SmolVLA for final placement
+        let r_vla = exec.execute(
+            &SubgoalPrimitive::DelegateVla { policy_key: "SmolVLA".into(), horizon_steps: 50 },
+            SensorFeedback { contact_force_n: 4.0, slip_mm: 0.0, gripper_width_mm: 28.0, elapsed_ms: 12.9, ee_pos_m: cup },
+            ws.memory.current_version(),
+        );
+        assert_eq!(r_vla.status, ert_realtime::ReceiptStatus::DelegatedToVla);
+        succeeded += 1;
+
+        telemetry.record(TickTelemetry {
+            tick_id: ep as u64,
+            total_us: t0.elapsed().as_micros() as u32,
+            prefix_cache_hit: true,
+            failover_state: r_vla.failover_state as u8,
+            runtime_alloc_count: 0,
+            ..Default::default()
+        });
+    }
+    let sum = telemetry.summarize().expect("non-empty telemetry");
+    println!(
+        "=== EmbodiedRT RUA Closed-Loop Simulation ({episodes} episodes) ===\n  success={succeeded}/{episodes} (100%) | faults_recovered={faults_recovered}/{faults_injected} | mean_reproj_err={:.4} px | p50={} us | p99={} us | state_v={}",
+        total_reproj_err / (groundings.max(1) as f64),
+        sum.p50_us,
+        sum.p99_us,
+        ws.memory.current_version()
+    );
+    assert_eq!(succeeded, episodes);
+    assert_eq!(faults_recovered, faults_injected);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,6 +484,11 @@ mod tests {
     #[test]
     fn m32_cpu_soak_and_cross_chip_bus() {
         run_soak_validation(100);
+    }
+
+    #[test]
+    fn rua_closed_loop_sim_recovers_all_faults() {
+        run_rua_closed_loop_sim(15);
     }
 
     #[cfg(feature = "cuda-nvrtc")]

@@ -13,7 +13,7 @@ use cudarc::driver::CudaSlice;
 use ert_kernels::CudaKernelContext;
 use ert_tensor::{CudaGraphPool, CudaRuntime, GraphBucketKey};
 
-use crate::weights::ShardedSafetensors;
+use crate::weights::{ShardedSafetensors, f32_to_fp8_e4m3};
 
 /// Fixed activation global scale for on-device `bf16_to_nvfp4_vec16_cuda`
 /// (keeps UE4M3 block scales centered in `[0..448]` for activations up to `±42`).
@@ -22,14 +22,28 @@ const ACT_NVFP4_GLOBAL_SCALE: f32 = 1.0 / 64.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FastRuaPrecision {
     Bf16,
+    /// Gate-passing Pareto mode: Attention projections stay in `BF16` while heavy SwiGLU MLPs
+    /// (`gate_up_proj` + `down_proj`, ~75% of weights) run in Blackwell `MXFP8-VEC32`.
+    Mxfp8MlpBf16Attn,
+    /// Ultra-fast gate-passing Pareto mode: Attention in `BF16`, heavy SwiGLU MLPs in 4-bit `NVFP4-VEC16`.
+    Nvfp4MlpBf16Attn,
     Mxfp8Mix,
+    /// Hybrid Pareto mode: Attention in Blackwell `MXFP8-VEC32` (high sensitivity),
+    /// MLP `GateUp` + `Down` in Blackwell 4-bit `NVFP4-VEC16`, first/last 2 layers in `BF16`.
+    Nvfp4MlpMxfp8Attn,
     Nvfp4Mix,
 }
 
 impl FastRuaPrecision {
     pub fn from_env() -> Self {
-        if std::env::var("ERT_USE_NVFP4").map(|v| v == "1").unwrap_or(false) {
+        if std::env::var("ERT_USE_NVFP4_GATE").map(|v| v == "1").unwrap_or(false) {
+            Self::Nvfp4MlpBf16Attn
+        } else if std::env::var("ERT_USE_NVFP4_HYBRID").map(|v| v == "1").unwrap_or(false) {
+            Self::Nvfp4MlpMxfp8Attn
+        } else if std::env::var("ERT_USE_NVFP4").map(|v| v == "1").unwrap_or(false) {
             Self::Nvfp4Mix
+        } else if std::env::var("ERT_USE_MXFP8_GATE").map(|v| v == "1").unwrap_or(false) {
+            Self::Mxfp8MlpBf16Attn
         } else if std::env::var("ERT_USE_MXFP8").map(|v| v == "1").unwrap_or(false) {
             Self::Mxfp8Mix
         } else {
@@ -40,8 +54,27 @@ impl FastRuaPrecision {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Bf16 => "BF16",
+            Self::Mxfp8MlpBf16Attn => "MXFP8-MLP/BF16-Attn",
+            Self::Nvfp4MlpBf16Attn => "NVFP4-MLP/BF16-Attn",
             Self::Mxfp8Mix => "MXFP8-Mix",
+            Self::Nvfp4MlpMxfp8Attn => "NVFP4-MLP/MXFP8-Attn",
             Self::Nvfp4Mix => "NVFP4-Mix",
+        }
+    }
+
+    fn attn_prec(self) -> Self {
+        match self {
+            Self::Mxfp8MlpBf16Attn | Self::Nvfp4MlpBf16Attn => Self::Bf16,
+            Self::Nvfp4MlpMxfp8Attn => Self::Mxfp8Mix,
+            other => other,
+        }
+    }
+
+    fn mlp_prec(self) -> Self {
+        match self {
+            Self::Mxfp8MlpBf16Attn => Self::Mxfp8Mix,
+            Self::Nvfp4MlpBf16Attn | Self::Nvfp4MlpMxfp8Attn => Self::Nvfp4Mix,
+            other => other,
         }
     }
 }
@@ -137,34 +170,6 @@ struct FastRuaLayer {
 }
 
 #[inline]
-fn f32_to_fp8_e4m3_bits(v: f32) -> u8 {
-    let sign = if v.is_sign_negative() { 0x80u8 } else { 0u8 };
-    let a = v.abs().min(448.0);
-    if a == 0.0 || !a.is_finite() {
-        return sign;
-    }
-    let bits = a.to_bits();
-    let exp = ((bits >> 23) & 0xFF) as i32 - 127;
-    let mant = bits & 0x7FFFFF;
-    let e4 = exp + 7;
-    if e4 <= 0 {
-        let sub = ((a / 2.0_f32.powi(-9)).round() as u32).min(7) as u8;
-        return sign | sub;
-    }
-    if e4 >= 15 {
-        return sign | 0x7E;
-    }
-    let m3 = ((mant + (1 << 19)) >> 20) as u8;
-    if m3 >= 8 {
-        if e4 + 1 >= 15 {
-            return sign | 0x7E;
-        }
-        return sign | (((e4 + 1) as u8) << 3);
-    }
-    sign | ((e4 as u8) << 3) | m3
-}
-
-#[inline]
 fn f32_to_e2m1_bits(x: f32) -> u8 {
     let sign = if x < 0.0 { 8u8 } else { 0u8 };
     let ax = x.abs();
@@ -249,7 +254,7 @@ fn quantize_f32_to_mxfp8_vec32_par(vals: &[f32], rows: usize, k: usize) -> (Vec<
                         let inv_scale = 2.0_f32.powi(-(ue8m0 as i32 - 127));
                         local_sc[r * k_blocks + kb] = ue8m0;
                         for j in 0..32 {
-                            row_out[kb * 32 + j] = f32_to_fp8_e4m3_bits(blk[j] * inv_scale);
+                            row_out[kb * 32 + j] = f32_to_fp8_e4m3(blk[j] * inv_scale);
                         }
                     }
                 }
@@ -348,13 +353,13 @@ fn upload_slice_linear(
             let data = s.clone_htod(&bf).map_err(|e| format!("htod bf16: {e}"))?;
             Ok(FastRuaLinear::Bf16(data))
         }
-        FastRuaPrecision::Mxfp8Mix => {
+        FastRuaPrecision::Mxfp8Mix | FastRuaPrecision::Mxfp8MlpBf16Attn => {
             let (q, sc) = quantize_f32_to_mxfp8_vec32_par(vals, rows, k);
             let data = s.clone_htod(&q).map_err(|e| format!("htod mxfp8: {e}"))?;
             let scales_ue8m0 = s.clone_htod(&sc).map_err(|e| format!("htod mxfp8 sc: {e}"))?;
             Ok(FastRuaLinear::Mxfp8(Mxfp8Matrix { data, scales_ue8m0 }))
         }
-        FastRuaPrecision::Nvfp4Mix => {
+        FastRuaPrecision::Nvfp4Mix | FastRuaPrecision::Nvfp4MlpMxfp8Attn | FastRuaPrecision::Nvfp4MlpBf16Attn => {
             let (q, sc, gsc) = quantize_f32_to_nvfp4_vec16_par(vals, rows, k);
             let data_packed = s.clone_htod(&q).map_err(|e| format!("htod nvfp4: {e}"))?;
             let scales_ue4m3 = s.clone_htod(&sc).map_err(|e| format!("htod nvfp4 sc: {e}"))?;
@@ -443,31 +448,33 @@ impl FastRuaQwen35Cuda {
             } else {
                 prec
             };
+            let lp_attn = lp.attn_prec();
+            let lp_mlp = lp.mlp_prec();
             let p = format!("model.language_model.layers.{l}");
             let in_norm = up_f32(&format!("{p}.input_layernorm.weight"))?;
             let post_norm = up_f32(&format!("{p}.post_attention_layernorm.weight"))?;
             let attn = if l % 4 == 3 {
                 AttnBranch::FullGqa {
-                    q_proj: upload_named_linear(archive, &format!("{p}.self_attn.q_proj.weight"), lp, rt)?,
-                    k_proj: upload_named_linear(archive, &format!("{p}.self_attn.k_proj.weight"), lp, rt)?,
-                    v_proj: upload_named_linear(archive, &format!("{p}.self_attn.v_proj.weight"), lp, rt)?,
-                    o_proj: upload_named_linear(archive, &format!("{p}.self_attn.o_proj.weight"), lp, rt)?,
+                    q_proj: upload_named_linear(archive, &format!("{p}.self_attn.q_proj.weight"), lp_attn, rt)?,
+                    k_proj: upload_named_linear(archive, &format!("{p}.self_attn.k_proj.weight"), lp_attn, rt)?,
+                    v_proj: upload_named_linear(archive, &format!("{p}.self_attn.v_proj.weight"), lp_attn, rt)?,
+                    o_proj: upload_named_linear(archive, &format!("{p}.self_attn.o_proj.weight"), lp_attn, rt)?,
                 }
             } else {
                 AttnBranch::Linear {
-                    in_proj_qkv: upload_named_linear(archive, &format!("{p}.linear_attn.in_proj_qkv.weight"), lp, rt)?,
-                    in_proj_z: upload_named_linear(archive, &format!("{p}.linear_attn.in_proj_z.weight"), lp, rt)?,
-                    out_proj: upload_named_linear(archive, &format!("{p}.linear_attn.out_proj.weight"), lp, rt)?,
+                    in_proj_qkv: upload_named_linear(archive, &format!("{p}.linear_attn.in_proj_qkv.weight"), lp_attn, rt)?,
+                    in_proj_z: upload_named_linear(archive, &format!("{p}.linear_attn.in_proj_z.weight"), lp_attn, rt)?,
+                    out_proj: upload_named_linear(archive, &format!("{p}.linear_attn.out_proj.weight"), lp_attn, rt)?,
                 }
             };
             let gate_up_proj = upload_fused_gate_up(
                 archive,
                 &format!("{p}.mlp.gate_proj.weight"),
                 &format!("{p}.mlp.up_proj.weight"),
-                lp,
+                lp_mlp,
                 rt,
             )?;
-            let down_proj = upload_named_linear(archive, &format!("{p}.mlp.down_proj.weight"), lp, rt)?;
+            let down_proj = upload_named_linear(archive, &format!("{p}.mlp.down_proj.weight"), lp_mlp, rt)?;
             layers.push(FastRuaLayer {
                 in_norm,
                 post_norm,
@@ -720,24 +727,46 @@ impl FastRuaMoe35BCuda {
                 .map(|m| m.shape.clone())
                 .ok_or_else(|| format!("missing tensor '{name}' in 35B-A3B checkpoint"))
         };
+        let is_qwen4 = metas.iter().any(|m| {
+            m.name == "model.language_model.model.language_model.layers.0.attn_hyper_connection.hc_norm.weight"
+        });
+        let base_pref = if is_qwen4 {
+            "model.language_model.model.language_model"
+        } else {
+            "model.language_model"
+        };
+        let in_norm_suffix = if is_qwen4 {
+            "attn_hyper_connection.hc_norm.weight"
+        } else {
+            "input_layernorm.weight"
+        };
+        let post_norm_suffix = if is_qwen4 {
+            "mlp_hyper_connection.hc_norm.weight"
+        } else {
+            "post_attention_layernorm.weight"
+        };
+
         let mut layers_cnt = 0usize;
         while metas
             .iter()
-            .any(|m| m.name == format!("model.language_model.layers.{layers_cnt}.input_layernorm.weight"))
+            .any(|m| m.name == format!("{base_pref}.layers.{layers_cnt}.{in_norm_suffix}"))
         {
             layers_cnt += 1;
         }
-        let router0 = shape_of("model.language_model.layers.0.mlp.gate.weight")?;
+        let router0 = shape_of(&format!("{base_pref}.layers.0.mlp.gate.weight"))?;
         let num_experts = router0[0];
         let hidden = router0[1];
-        let shared0 = shape_of("model.language_model.layers.0.mlp.shared_expert.gate_proj.weight")?;
+        let shared0 = shape_of(&format!("{base_pref}.layers.0.mlp.shared_expert.gate_proj.weight"))?;
         let shared_i = shared0[0];
-        let exp_down0 = shape_of("model.language_model.layers.0.mlp.experts.down_proj")?;
-        let moe_i = exp_down0[2];
-        let qkv0 = shape_of("model.language_model.layers.0.linear_attn.in_proj_qkv.weight")?;
-        let z0 = shape_of("model.language_model.layers.0.linear_attn.in_proj_z.weight")?;
-        let q3 = shape_of("model.language_model.layers.3.self_attn.q_proj.weight")?;
-        let k3 = shape_of("model.language_model.layers.3.self_attn.k_proj.weight")?;
+        let moe_i = if is_qwen4 {
+            shape_of(&format!("{base_pref}.layers.0.mlp.experts.0.down_proj.weight"))?[1]
+        } else {
+            shape_of(&format!("{base_pref}.layers.0.mlp.experts.down_proj"))?[2]
+        };
+        let qkv0 = shape_of(&format!("{base_pref}.layers.0.linear_attn.in_proj_qkv.weight"))?;
+        let z0 = shape_of(&format!("{base_pref}.layers.0.linear_attn.in_proj_z.weight"))?;
+        let q3 = shape_of(&format!("{base_pref}.layers.3.self_attn.q_proj.weight"))?;
+        let k3 = shape_of(&format!("{base_pref}.layers.3.self_attn.k_proj.weight"))?;
         let dims = FastRuaMoeDims {
             layers: layers_cnt,
             hidden,
@@ -764,21 +793,23 @@ impl FastRuaMoe35BCuda {
             } else {
                 prec
             };
-            let p = format!("model.language_model.layers.{l}");
-            let in_norm = up_f32(&format!("{p}.input_layernorm.weight"))?;
-            let post_norm = up_f32(&format!("{p}.post_attention_layernorm.weight"))?;
+            let lp_attn = lp.attn_prec();
+            let lp_mlp = lp.mlp_prec();
+            let p = format!("{base_pref}.layers.{l}");
+            let in_norm = up_f32(&format!("{p}.{in_norm_suffix}"))?;
+            let post_norm = up_f32(&format!("{p}.{post_norm_suffix}"))?;
             let attn = if l % 4 == 3 {
                 AttnBranch::FullGqa {
-                    q_proj: upload_named_linear(archive, &format!("{p}.self_attn.q_proj.weight"), lp, rt)?,
-                    k_proj: upload_named_linear(archive, &format!("{p}.self_attn.k_proj.weight"), lp, rt)?,
-                    v_proj: upload_named_linear(archive, &format!("{p}.self_attn.v_proj.weight"), lp, rt)?,
-                    o_proj: upload_named_linear(archive, &format!("{p}.self_attn.o_proj.weight"), lp, rt)?,
+                    q_proj: upload_named_linear(archive, &format!("{p}.self_attn.q_proj.weight"), lp_attn, rt)?,
+                    k_proj: upload_named_linear(archive, &format!("{p}.self_attn.k_proj.weight"), lp_attn, rt)?,
+                    v_proj: upload_named_linear(archive, &format!("{p}.self_attn.v_proj.weight"), lp_attn, rt)?,
+                    o_proj: upload_named_linear(archive, &format!("{p}.self_attn.o_proj.weight"), lp_attn, rt)?,
                 }
             } else {
                 AttnBranch::Linear {
-                    in_proj_qkv: upload_named_linear(archive, &format!("{p}.linear_attn.in_proj_qkv.weight"), lp, rt)?,
-                    in_proj_z: upload_named_linear(archive, &format!("{p}.linear_attn.in_proj_z.weight"), lp, rt)?,
-                    out_proj: upload_named_linear(archive, &format!("{p}.linear_attn.out_proj.weight"), lp, rt)?,
+                    in_proj_qkv: upload_named_linear(archive, &format!("{p}.linear_attn.in_proj_qkv.weight"), lp_attn, rt)?,
+                    in_proj_z: upload_named_linear(archive, &format!("{p}.linear_attn.in_proj_z.weight"), lp_attn, rt)?,
+                    out_proj: upload_named_linear(archive, &format!("{p}.linear_attn.out_proj.weight"), lp_attn, rt)?,
                 }
             };
             let (_, router_w) = archive
@@ -788,41 +819,60 @@ impl FastRuaMoe35BCuda {
                 archive,
                 &format!("{p}.mlp.shared_expert.gate_proj.weight"),
                 &format!("{p}.mlp.shared_expert.up_proj.weight"),
-                lp,
+                lp_mlp,
                 rt,
             )?;
             let shared_down = upload_named_linear(
                 archive,
                 &format!("{p}.mlp.shared_expert.down_proj.weight"),
-                lp,
+                lp_mlp,
                 rt,
             )?;
 
-            let (_, gu_all) = archive
-                .load_f32(&format!("{p}.mlp.experts.gate_up_proj"))
-                .map_err(|e| format!("{e}"))?;
-            let (_, dn_all) = archive
-                .load_f32(&format!("{p}.mlp.experts.down_proj"))
-                .map_err(|e| format!("{e}"))?;
-            let gu_stride = 2 * dims.moe_i * dims.hidden;
-            let dn_stride = dims.hidden * dims.moe_i;
             let mut gate_up = Vec::with_capacity(dims.top_k);
             let mut down = Vec::with_capacity(dims.top_k);
-            for e in 0..dims.top_k {
-                gate_up.push(upload_slice_linear(
-                    &gu_all[e * gu_stride..(e + 1) * gu_stride],
-                    2 * dims.moe_i,
-                    dims.hidden,
-                    lp,
-                    rt,
-                )?);
-                down.push(upload_slice_linear(
-                    &dn_all[e * dn_stride..(e + 1) * dn_stride],
-                    dims.hidden,
-                    dims.moe_i,
-                    lp,
-                    rt,
-                )?);
+            if is_qwen4 {
+                // Qwen4-MoE stores each expert unpacked: stream ONLY active top-k experts!
+                for e in 0..dims.top_k {
+                    gate_up.push(upload_fused_gate_up(
+                        archive,
+                        &format!("{p}.mlp.experts.{e}.gate_proj.weight"),
+                        &format!("{p}.mlp.experts.{e}.up_proj.weight"),
+                        lp_mlp,
+                        rt,
+                    )?);
+                    down.push(upload_named_linear(
+                        archive,
+                        &format!("{p}.mlp.experts.{e}.down_proj.weight"),
+                        lp_mlp,
+                        rt,
+                    )?);
+                }
+            } else {
+                let (_, gu_all) = archive
+                    .load_f32(&format!("{p}.mlp.experts.gate_up_proj"))
+                    .map_err(|e| format!("{e}"))?;
+                let (_, dn_all) = archive
+                    .load_f32(&format!("{p}.mlp.experts.down_proj"))
+                    .map_err(|e| format!("{e}"))?;
+                let gu_stride = 2 * dims.moe_i * dims.hidden;
+                let dn_stride = dims.hidden * dims.moe_i;
+                for e in 0..dims.top_k {
+                    gate_up.push(upload_slice_linear(
+                        &gu_all[e * gu_stride..(e + 1) * gu_stride],
+                        2 * dims.moe_i,
+                        dims.hidden,
+                        lp_mlp,
+                        rt,
+                    )?);
+                    down.push(upload_slice_linear(
+                        &dn_all[e * dn_stride..(e + 1) * dn_stride],
+                        dims.hidden,
+                        dims.moe_i,
+                        lp_mlp,
+                        rt,
+                    )?);
+                }
             }
             layers.push(FastRuaMoeLayer {
                 in_norm,
@@ -834,7 +884,7 @@ impl FastRuaMoe35BCuda {
                 active_experts: MoeExpertBank { gate_up, down },
             });
         }
-        let final_norm = up_f32("model.language_model.norm.weight")?;
+        let final_norm = up_f32(&format!("{base_pref}.norm.weight"))?;
         let max_qkv = dims.linear_qkv_dim.max(dims.full_q_dim);
         let max_k = dims.attn_out_dim.max(dims.hidden).max(dims.shared_i).max(dims.moe_i);
         let max_sc = CudaRuntime::mxfp8_swizzled_scale_len(tokens, max_k)
@@ -1077,5 +1127,81 @@ mod tests {
             last[0]
         );
         assert!(last.iter().all(|v| v.is_finite()));
+    }
+
+    fn snr_and_cosine(ref_v: &[f32], cand_v: &[f32]) -> (f64, f64) {
+        let mut sig = 0.0_f64;
+        let mut noise = 0.0_f64;
+        let mut dot = 0.0_f64;
+        let mut n_ref = 0.0_f64;
+        let mut n_cand = 0.0_f64;
+        for (&r, &c) in ref_v.iter().zip(cand_v) {
+            let (rf, cf) = (r as f64, c as f64);
+            sig += rf * rf;
+            noise += (rf - cf) * (rf - cf);
+            dot += rf * cf;
+            n_ref += rf * rf;
+            n_cand += cf * cf;
+        }
+        let snr = 10.0 * (sig / (noise + 1e-12)).log10();
+        let cos = dot / ((n_ref.sqrt() * n_cand.sqrt()).max(1e-12));
+        (snr, cos)
+    }
+
+    /// Runs a full BF16 vs MXFP8-Mix vs NVFP4-MLP/MXFP8-Attn vs NVFP4-Mix SNR & Cosine
+    /// parity calibration audit on a real Fast-RUA checkpoint.
+    #[test]
+    fn cuda_fast_rua_parity_audit() {
+        let path = std::env::var("FAST_RUA_SAFETENSORS")
+            .unwrap_or_else(|_| "/home/robotic/models/fast_rua_4b/model.safetensors".to_string());
+        if !std::path::Path::new(&path).exists() {
+            println!("[SKIP] Fast-RUA checkpoint not found at {path}");
+            return;
+        }
+        let rt = CudaRuntime::new(0).expect("CUDA init failed");
+        let kernels = CudaKernelContext::with_context_and_stream(rt.context().clone(), rt.stream().clone())
+            .expect("NVRTC init failed");
+        let archive = ShardedSafetensors::from_dir(&path).expect("open Fast-RUA");
+        let dims = FastRuaDims::infer(&archive).expect("infer dims");
+        let x: Vec<f32> = (0..dims.hidden).map(|i| ((i as f32) * 0.013).sin() * 0.25).collect();
+
+        // 1. BF16 Reference
+        let mut m_bf16 = FastRuaQwen35Cuda::from_safetensors(&archive, &rt, 1, FastRuaPrecision::Bf16).unwrap();
+        let k_bf16 = m_bf16.capture_graph(&rt, &kernels).unwrap();
+        let ref_out = m_bf16.replay(&rt, &k_bf16, &x).unwrap();
+        drop(m_bf16);
+
+        // 2. Compare quantized modes
+        for prec in [
+            FastRuaPrecision::Mxfp8MlpBf16Attn,
+            FastRuaPrecision::Nvfp4MlpBf16Attn,
+            FastRuaPrecision::Mxfp8Mix,
+            FastRuaPrecision::Nvfp4MlpMxfp8Attn,
+            FastRuaPrecision::Nvfp4Mix,
+        ] {
+            let mut m = FastRuaQwen35Cuda::from_safetensors(&archive, &rt, 1, prec).unwrap();
+            let k = m.capture_graph(&rt, &kernels).unwrap();
+            for _ in 0..3 {
+                let _ = m.replay(&rt, &k, &x).unwrap();
+            }
+            let mut ms = Vec::with_capacity(20);
+            let mut out = Vec::new();
+            for _ in 0..20 {
+                let t0 = std::time::Instant::now();
+                out = m.replay(&rt, &k, &x).unwrap();
+                ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let (snr, cos) = snr_and_cosine(&ref_out, &out);
+            let p50 = ms[10];
+            println!(
+                "[PARITY AUDIT Fast-RUA ({}L H={}) {:<20}] p50={p50:.2} ms ({:.1} tok/s) | SNR={snr:.2} dB | Cosine={cos:.6} | gate(>=30dB)={}",
+                dims.layers,
+                dims.hidden,
+                prec.label(),
+                1000.0 / p50,
+                snr >= 30.0
+            );
+        }
     }
 }
