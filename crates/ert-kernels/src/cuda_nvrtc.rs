@@ -1703,6 +1703,107 @@ extern "C" __global__ void bf16_to_nvfp4_vec16_kernel(
     }
 }
 
+__device__ __forceinline__ float e2m1_nib_to_f32_fast(unsigned int nib) {
+    unsigned int mag = nib & 7u;
+    float v = (mag < 2u)
+        ? ((float)mag * 0.5f)
+        : __int_as_float((((mag >> 1) + 126u) << 23) | ((mag & 1u) << 22));
+    return (nib & 8u) ? -v : v;
+}
+
+__device__ __forceinline__ float ue4m3_to_f32_fast(unsigned int code) {
+    unsigned int e = (code >> 3) & 15u;
+    unsigned int m = code & 7u;
+    return (e == 0u)
+        ? ((float)m * (1.0f / 512.0f))
+        : __int_as_float(((e + 120u) << 23) | (m << 20));
+}
+
+__device__ __forceinline__ float dot_nvfp4_8bytes_bf16(
+    unsigned int w0,
+    unsigned int w1,
+    const unsigned short* __restrict__ x16
+) {
+    float s = 0.0f;
+    // Load 16 BF16 activations (32 bytes = 2 x uint4) from L1/L2 cache
+    uint4 xv0 = __ldg(reinterpret_cast<const uint4*>(x16));
+    uint4 xv1 = __ldg(reinterpret_cast<const uint4*>(x16 + 8));
+    unsigned int xw[8] = {xv0.x, xv0.y, xv0.z, xv0.w, xv1.x, xv1.y, xv1.z, xv1.w};
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        unsigned int byte_v = (w0 >> (i * 8)) & 0xFFu;
+        float f_lo = e2m1_nib_to_f32_fast(byte_v & 0x0Fu);
+        float f_hi = e2m1_nib_to_f32_fast((byte_v >> 4) & 0x0Fu);
+        unsigned int pair = xw[i];
+        s = fmaf(f_lo, bf16_to_f32_val((unsigned short)(pair & 0xFFFFu)), s);
+        s = fmaf(f_hi, bf16_to_f32_val((unsigned short)(pair >> 16)), s);
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        unsigned int byte_v = (w1 >> (i * 8)) & 0xFFu;
+        float f_lo = e2m1_nib_to_f32_fast(byte_v & 0x0Fu);
+        float f_hi = e2m1_nib_to_f32_fast((byte_v >> 4) & 0x0Fu);
+        unsigned int pair = xw[4 + i];
+        s = fmaf(f_lo, bf16_to_f32_val((unsigned short)(pair & 0xFFFFu)), s);
+        s = fmaf(f_hi, bf16_to_f32_val((unsigned short)(pair >> 16)), s);
+    }
+    return s;
+}
+
+// High-bandwidth W4A16 Fused NVFP4 GEMV for M=1 decode:
+// Pure-register branchless E2M1 & UE4M3 decode (zero constant-cache serialization!),
+// 128-bit coalesced 4-bit weight loads + 128-byte coalesced row-major UE4M3 scale loads
+// against full-precision BF16 activations (zero 512B swizzle stride amplification!).
+// Requires k % 64 == 0. Uses 8 warps/CTA (256 threads) for peak Blackwell occupancy.
+extern "C" __global__ void nvfp4_w4a16_gemv_bf16_kernel(
+    const unsigned short* __restrict__ x_bf16,
+    const unsigned char* __restrict__ w_fp4,
+    const unsigned char* __restrict__ w_scales_linear_ue4m3,
+    float global_scale,
+    unsigned short* __restrict__ out_bf16,
+    int k,
+    int n
+) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = (blockIdx.x << 3) + warp_id;
+    if (row >= n) return;
+
+    int k_blocks = k >> 4;
+    int k_tiles = k_blocks >> 2; // k / 64
+    const unsigned int* sc_row = reinterpret_cast<const unsigned int*>(
+        w_scales_linear_ue4m3 + ((size_t)row * (size_t)k_blocks)
+    );
+    const unsigned char* w_row = w_fp4 + ((size_t)row * (size_t)(k >> 1));
+
+    float acc = 0.0f;
+    for (int kt = lane; kt < k_tiles; kt += 32) {
+        unsigned int sc4 = __ldg(sc_row + kt);
+        const uint4* w_ptr = reinterpret_cast<const uint4*>(w_row + (kt << 5));
+        uint4 p0 = __ldg(w_ptr);
+        uint4 p1 = __ldg(w_ptr + 1);
+        const unsigned short* x_ptr = x_bf16 + (kt << 6);
+
+        float s0 = ue4m3_to_f32_fast(sc4 & 0xFFu);
+        float s1 = ue4m3_to_f32_fast((sc4 >> 8) & 0xFFu);
+        float s2 = ue4m3_to_f32_fast((sc4 >> 16) & 0xFFu);
+        float s3 = ue4m3_to_f32_fast((sc4 >> 24) & 0xFFu);
+
+        acc = fmaf(s0, dot_nvfp4_8bytes_bf16(p0.x, p0.y, x_ptr), acc);
+        acc = fmaf(s1, dot_nvfp4_8bytes_bf16(p0.z, p0.w, x_ptr + 16), acc);
+        acc = fmaf(s2, dot_nvfp4_8bytes_bf16(p1.x, p1.y, x_ptr + 32), acc);
+        acc = fmaf(s3, dot_nvfp4_8bytes_bf16(p1.z, p1.w, x_ptr + 48), acc);
+    }
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, offset);
+    }
+    if (lane == 0) {
+        out_bf16[row] = f32_to_bf16_rn(acc * global_scale);
+    }
+}
+
 // Fused packed QKV `[S, 3*nh*hd]` -> separate `q_hsd, k_hsd, v_hsd [nh, S, hd]` in 1 launch (replaces 3 in GR00T!).
 extern "C" __global__ void qkv_split_transpose_bf16_kernel(
     const unsigned short* __restrict__ qkv,
@@ -2347,6 +2448,7 @@ pub struct CudaKernelContext {
     fn_reglu_packed_bf16: CudaFunction,
     fn_bf16_to_mxfp8_vec32: CudaFunction,
     fn_bf16_to_nvfp4_vec16: CudaFunction,
+    fn_nvfp4_w4a16_gemv_bf16: CudaFunction,
     fn_geglu_packed_bf16: CudaFunction,
     fn_rope_bf16_strided: CudaFunction,
     fn_qkv_split_rope_mqa_bf16: CudaFunction,
@@ -2431,6 +2533,7 @@ impl CudaKernelContext {
         let fn_reglu_packed_bf16 = load("reglu_packed_bf16_fp32acc_kernel")?;
         let fn_bf16_to_mxfp8_vec32 = load("bf16_to_mxfp8_vec32_kernel")?;
         let fn_bf16_to_nvfp4_vec16 = load("bf16_to_nvfp4_vec16_kernel")?;
+        let fn_nvfp4_w4a16_gemv_bf16 = load("nvfp4_w4a16_gemv_bf16_kernel")?;
         let fn_geglu_packed_bf16 = load("geglu_packed_bf16_fp32acc_kernel")?;
         let fn_rope_bf16_strided = load("rope_bf16_strided_inplace_kernel")?;
         let fn_qkv_split_rope_mqa_bf16 = load("qkv_split_rope_mqa_bf16_kernel")?;
@@ -2504,6 +2607,7 @@ impl CudaKernelContext {
             fn_reglu_packed_bf16,
             fn_bf16_to_mxfp8_vec32,
             fn_bf16_to_nvfp4_vec16,
+            fn_nvfp4_w4a16_gemv_bf16,
             fn_geglu_packed_bf16,
             fn_rope_bf16_strided,
             fn_qkv_split_rope_mqa_bf16,
@@ -3343,6 +3447,34 @@ impl CudaKernelContext {
         let mut b = self.stream.launch_builder(&self.fn_bf16_to_nvfp4_vec16);
         b.arg(x_bf16).arg(out_fp4).arg(out_scales_ue4m3).arg(&r_i).arg(&k_i).arg(&global_scale);
         unsafe { b.launch(cfg) }.map_err(|e| format!("launch bf16_to_nvfp4_vec16 failed: {e}"))?;
+        Ok(())
+    }
+
+    /// High-bandwidth W4A16 Fused NVFP4 GEMV (`M = 1`) directly reading 4-bit E2M1 weights
+    /// and 128×4 swizzled UE4M3 block scales against BF16 activations (zero activation quant).
+    #[allow(clippy::too_many_arguments)]
+    pub fn nvfp4_w4a16_gemv_bf16_cuda(
+        &self,
+        x_bf16: &CudaSlice<half::bf16>,
+        w_fp4: &CudaSlice<u8>,
+        w_scales_ue4m3: &CudaSlice<u8>,
+        global_scale: f32,
+        out_bf16: &mut CudaSlice<half::bf16>,
+        k: usize,
+        n: usize,
+    ) -> Result<(), String> {
+        let grid = (n as u32).div_ceil(8).max(1);
+        let (k_i, n_i) = (k as i32, n as i32);
+        let cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = self.stream.launch_builder(&self.fn_nvfp4_w4a16_gemv_bf16);
+        b.arg(x_bf16)
+            .arg(w_fp4)
+            .arg(w_scales_ue4m3)
+            .arg(&global_scale)
+            .arg(out_bf16)
+            .arg(&k_i)
+            .arg(&n_i);
+        unsafe { b.launch(cfg) }.map_err(|e| format!("launch nvfp4_w4a16_gemv_bf16 failed: {e}"))?;
         Ok(())
     }
 

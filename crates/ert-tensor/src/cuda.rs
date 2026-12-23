@@ -218,6 +218,15 @@ impl CudaRuntime {
         &self.ctx
     }
 
+    /// Returns the number of Streaming Multiprocessors (`CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT`)
+    /// on the active CUDA device (e.g., `20` on Jetson Thor, `170` on RTX 5090, `188` on RTX PRO 6000).
+    pub fn sm_count(&self) -> usize {
+        self.ctx
+            .attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+            .map(|v| v.max(1) as usize)
+            .unwrap_or(1)
+    }
+
     pub fn stream(&self) -> &Arc<CudaStream> {
         &self.compute_stream
     }

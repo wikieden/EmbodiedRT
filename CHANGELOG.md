@@ -69,6 +69,16 @@ Every release entry explicitly records **Why** each optimization was introduced,
   - **End-to-End Lossless `BF16` (27B `BF16` + DFlash `BF16`)**: `AR-1tok = 32.78 ms` (`30.5 tok/s`) vs `Cycle = 3.12 + 34.34 = 37.46 ms` → at $\tau = 6$ tok/cycle: **`160.2 tok/s` (`5.25×` vs AR, 32-tok `~200 ms` / `5 Hz`)**; at $\tau = 8$ tok/cycle: **`213.6 tok/s` (`7.00×` vs AR, 32-tok `~150 ms`)**.
   - **End-to-End Pareto Hybrid (27B `NVFP4-MLP/BF16-Attn` `21.39 ms` + DFlash `MXFP8-MLP/BF16-Attn` `2.39 ms` / `BF16` `3.11 ms`)**: `Cycle = 23.78–24.50 ms` → at $\tau = 6$ tok/cycle: **`245–252 tok/s` (`5.3×–5.5×` vs NVFP4-AR / `8.0×–8.3×` vs BF16-AR, 32-tok `~127–131 ms` / `~7.8 Hz`)**; at $\tau = 8$ tok/cycle: **`327–336 tok/s` (32-tok `~95–98 ms` / `> 10 Hz`)**.
 
+### 5. Hardware-Aware W4A16 Fused `NVFP4` GEMV (`nvfp4_w4a16_gemv_bf16_kernel`, `SM >= 64`)
+- **Why**: At `M=1` single-token decode on high-SM discrete Blackwell GPUs (`RTX 5090` 170 SMs, `RTX PRO 6000` 188 SMs), `cuBLASLt` W4A4 (`NVFP4 × NVFP4`) incurs both an extra `bf16_to_nvfp4` activation quantization launch per GEMM and `M=1` Tensor Core tile padding, while 4-bit activation quantization reduces output `SNR` by ~2.9 dB.
+- **Principle & Design Rationale**:
+  - **Pure-Register Branchless ALU + Coalesced Row-Major Scales (`ert-kernels/src/cuda_nvrtc.rs`)**: Reads packed 4-bit `E2M1` weights via 128-bit `uint4` loads and contiguous row-major `scales_linear_ue4m3` (`128 B` per warp, eliminating `512 B` swizzle-stride bandwidth amplification), decoding `E2M1` and `UE4M3` purely in registers (eliminating `__constant__` LUT warp serialization) against full-precision `BF16` activations.
+  - **Automatic SM-Count Dispatch (`rt.sm_count() >= 64`)**: Discrete Blackwell GPUs (`170–188 SMs`) have `~16×` the scalar CUDA-core ALU throughput of Jetson Thor (`20 SMs`), so `M=1` automatically routes to W4A16 Fused GEMV on discrete Blackwell (gaining both speed AND `+2.9 dB` SNR) while `M >= 2` (DFlash 16-tok verify / prefill) and low-SM edge Blackwell (`Jetson Thor`, 20 SMs) stay on `cuBLASLt` FP4 Tensor Cores (avoiding scalar ALU saturation on 20 SMs).
+- **Verified Evidence (RTX PRO 6000 Blackwell 96 GB `RTXPro3-168`, `188 SMs`, `Fast-RUA-27B-RL` `M=1`)**:
+  - `NVFP4-MLP/BF16-Attn`: `21.64 ms / 33.01 dB` → **`20.56 ms` (`48.6 tok/s`) / `35.93 dB` (`+2.92 dB`, `Cos = 0.999872` ✅ PASS)**
+  - `NVFP4-MLP/MXFP8-Attn`: `19.30 ms` → **`18.52 ms` (`54.0 tok/s`)**
+  - `NVFP4-Mix`: `16.63 ms / 16.34 dB` → **`15.26 ms` (`65.5 tok/s`, `+9.0%`) / `19.10 dB` (`+2.76 dB`)**
+
 ---
 
 ## [0.2.1] - 2026-12-22

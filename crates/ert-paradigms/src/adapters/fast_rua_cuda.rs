@@ -149,6 +149,8 @@ struct Mxfp8Matrix {
 struct Nvfp4Matrix {
     data_packed: CudaSlice<u8>,
     scales_ue4m3: CudaSlice<u8>,
+    /// Contiguous row-major `[rows, k / 16]` UE4M3 block scales for coalesced M=1 W4A16 GEMV.
+    scales_linear_ue4m3: CudaSlice<u8>,
     global_scale: f32,
 }
 
@@ -291,7 +293,8 @@ fn quantize_f32_to_mxfp8_vec32_par(vals: &[f32], rows: usize, k: usize) -> (Vec<
 }
 
 /// Parallelized multi-threaded Blackwell 4-bit NVFP4 (`CUDA_R_4F_E2M1`, `VEC16_UE4M3`) weight quantization.
-fn quantize_f32_to_nvfp4_vec16_par(vals: &[f32], rows: usize, k: usize) -> (Vec<u8>, Vec<u8>, f32) {
+/// Returns `(packed_fp4, scales_swizzled_128x4, scales_linear_row_major, global_scale)`.
+fn quantize_f32_to_nvfp4_vec16_par(vals: &[f32], rows: usize, k: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>, f32) {
     let k_blocks = k / 16;
     let global_amax = vals.iter().fold(0.0_f32, |a, &b| a.max(b.abs())).max(1e-6);
     let global_scale = global_amax / (6.0 * 448.0);
@@ -337,9 +340,11 @@ fn quantize_f32_to_nvfp4_vec16_par(vals: &[f32], rows: usize, k: usize) -> (Vec<
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
 
+    let mut scales_linear = Vec::with_capacity(rows * k_blocks);
     for (t_idx, local_sc) in per_row_scales.into_iter().enumerate() {
         let r_start = t_idx * rows_per_t;
         let r_count = local_sc.len() / k_blocks;
+        scales_linear.extend_from_slice(&local_sc);
         for r in 0..r_count {
             let row = r_start + r;
             for kb in 0..k_blocks {
@@ -348,7 +353,7 @@ fn quantize_f32_to_nvfp4_vec16_par(vals: &[f32], rows: usize, k: usize) -> (Vec<
             }
         }
     }
-    (packed, scales, global_scale)
+    (packed, scales, scales_linear, global_scale)
 }
 
 fn upload_slice_linear(
@@ -372,12 +377,16 @@ fn upload_slice_linear(
             Ok(FastRuaLinear::Mxfp8(Mxfp8Matrix { data, scales_ue8m0 }))
         }
         FastRuaPrecision::Nvfp4Mix | FastRuaPrecision::Nvfp4MlpMxfp8Attn | FastRuaPrecision::Nvfp4MlpBf16Attn => {
-            let (q, sc, gsc) = quantize_f32_to_nvfp4_vec16_par(vals, rows, k);
+            let (q, sc, sc_lin, gsc) = quantize_f32_to_nvfp4_vec16_par(vals, rows, k);
             let data_packed = s.clone_htod(&q).map_err(|e| format!("htod nvfp4: {e}"))?;
             let scales_ue4m3 = s.clone_htod(&sc).map_err(|e| format!("htod nvfp4 sc: {e}"))?;
+            let scales_linear_ue4m3 = s
+                .clone_htod(&sc_lin)
+                .map_err(|e| format!("htod nvfp4 sc_lin: {e}"))?;
             Ok(FastRuaLinear::Nvfp4(Nvfp4Matrix {
                 data_packed,
                 scales_ue4m3,
+                scales_linear_ue4m3,
                 global_scale: gsc,
             }))
         }
@@ -552,6 +561,29 @@ impl FastRuaQwen35Cuda {
                 rt.linear_mxfp8_vec32(q_x, q_sc, &wm.data, &wm.scales_ue8m0, None, out_bf16, m, k, n)
             }
             FastRuaLinear::Nvfp4(w4) => {
+                // Hardware-aware M=1 decode dispatch:
+                // - High-SM discrete Blackwell GPUs (SM >= 64: RTX 5090 170 SM, RTX PRO 6000 188 SM)
+                //   use W4A16 Fused NVFP4 GEMV (zero activation quant launch, +2.9 dB higher SNR, +9% faster).
+                // - Low-SM edge Blackwell (Jetson Thor 20 SM) stays on cuBLASLt FP4 Tensor Core
+                //   because scalar dequant ALU saturates 20 SMs before LPDDR5X bandwidth.
+                let use_w4a16 = match std::env::var("ERT_FORCE_W4A16").ok().as_deref() {
+                    Some("1") => true,
+                    Some("0") => false,
+                    _ => rt.sm_count() >= 64,
+                };
+                if m == 1 && k % 64 == 0 && use_w4a16 {
+                    return kernels
+                        .nvfp4_w4a16_gemv_bf16_cuda(
+                            x_bf16,
+                            &w4.data_packed,
+                            &w4.scales_linear_ue4m3,
+                            w4.global_scale,
+                            out_bf16,
+                            k,
+                            n,
+                        )
+                        .map_err(ert_tensor::TensorError::CudaDriver);
+                }
                 if quantize_x {
                     kernels
                         .bf16_to_nvfp4_vec16_cuda(x_bf16, q_x, q_sc, m, k, ACT_NVFP4_GLOBAL_SCALE)
