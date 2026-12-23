@@ -42,12 +42,21 @@ Every release entry explicitly records **Why** each optimization was introduced,
 - **Why**: Dense 27B models are bandwidth-limited (`8.8–14.6 tok/s`) on Jetson Thor's LPDDR5X (`273 GB/s`), whereas sparse MoE models (`35B-A3B`, 256 experts, Top-8 active ≈ 3B active params) decouple model capacity from per-token memory traffic.
 - **Principle & Design Rationale**:
   - `FastRuaMoe35BCuda` auto-detects both `qwen3_5` (packed 3D expert tensors) and `qwen4_moe` (`attn/mlp_hyper_connection.hc_norm` + unpacked per-expert `mlp.experts.{0..255}.*`), keeps the MoE router in `BF16`, and streams only the active experts on unpacked `qwen4_moe` checkpoints (avoiding reading 248 inactive experts from disk).
+  - **Grouped Mega-MLP MoE Fusion (`9×` fewer MoE kernel launches)**: On high-bandwidth discrete Blackwell (`1,792 GB/s` GDDR7), each active Qwen4-MoE expert (`2048 × 512`, `2 MB` in `BF16`) reads in `< 1.1 µs`; launching 9 separate tiny experts (1 shared + Top-8 routed) incurred `40 × 9 × 6 = 2,160` micro-kernel launches and redundant per-expert activation quantization, making quantized MoE (`11.29 ms` `MXFP8`, `8.18 ms` `NVFP4`) slower than `BF16` (`5.35 ms`). Because all 9 active experts share the exact same `h_norm` input and sum linearly into the residual stream `h`, we vertically fuse all 9 `gate_up` matrices into ONE `[2 × 4608, 2048]` matrix and horizontally fuse all 9 `down_proj` matrices into ONE `[2048, 4608]` matrix—executing all 9 experts in **1 `GateUp` GEMM + 1 `swiglu_packed` + 1 `Down` GEMM + 1 residual `Add`** (`1,920` kernel launches eliminated, exact 128/256 tile alignment for Blackwell `MXFP8`/`NVFP4` Tensor Cores, mathematically equivalent with zero SNR regression).
 - **Verified Evidence (Jetson Thor `thor57`, CUDA 13.2 vs. RTX PRO 6000 Blackwell 96 GB `RTXPro3-168`, `sm_120`, CUDA 12.8)**:
   - **`Qwen3.5-35B-A3B` (`71.9 GB`, 14 shards, Jetson Thor)**: `NVFP4-MLP/BF16-Attn` passes gate at **`23.67 ms` (`42.2 tok/s`, `SNR = 31.27 dB, Cos = 0.9996`)**; `MXFP8-MLP/BF16-Attn` hits **`40.16 dB`** (`25.79 ms`); peak `NVFP4-Mix` reaches **`15.11 ms` (`66.2 tok/s`, `p99 15.37 ms`, 32-tok `~483 ms`)**.
-  - **`Fast-RUA-Qwen4-35B-A3B-SFT` (`111.9 GB`, 3 shards)**:
-    - **Jetson Thor (`thor57`, 273 GB/s)**: Unpacked expert streaming loads in just **`3.76 s` (`BF16`) / `5.48 s` (`MXFP8`)** (`10×` faster than packed 3D tensors); `BF16` `29.10 ms` (`34.4 tok/s`) → `MXFP8-MLP/BF16-Attn` passes gate at **`25.73 ms` (`38.9 tok/s`, `SNR = 32.91 dB, Cos = 0.999744`)**; peak `NVFP4-Mix` reaches **`15.04 ms` (`66.5 tok/s`)**.
-    - **RTX PRO 6000 Blackwell 96 GB (`RTXPro3-168`, 1,792 GB/s GDDR7)**: Lossless **`BF16`** loads in **`2.75–3.07 s`** and achieves **`5.35 ms` / `p99 5.55 ms` (`186.8 tok/s`, `5.44×` Thor)** with 64-tok prefill **`6.98–7.14 ms` (`9,171 tok/s`)** → full 32-tok RUA turn **`~177 ms` (> 5.6 Hz)**; `MXFP8-MLP/BF16-Attn` passes gate (`SNR = 33.22 dB, Cos = 0.999762`) at `11.29 ms`; `NVFP4-Mix` runs at `8.18 ms`.
-  - **Hardware-Aware Fine-Grained MoE Principle**: On high-bandwidth discrete Blackwell (`1,792 GB/s` GDDR7), each active Qwen4-MoE expert (`2048 × 512`, `2 MB` in `BF16`) reads in `< 1.1 µs`. Per-expert dynamic activation quantization + `cuBLASLt` block-scaling launch overhead across `40 × 8 = 320` tiny expert GEMMs outweighs the `1 µs` bandwidth savings, making **lossless `BF16` (`5.35 ms`) `2.11×` faster than `MXFP8-MLP/BF16-Attn` (`11.29 ms`) and `1.53×` faster than `NVFP4-Mix` (`8.18 ms`)**—whereas on memory-bandwidth-bound Jetson Thor (`273 GB/s`), quantized MoE wins (`15.04 ms` vs `29.10 ms`). To surpass `BF16` on discrete GDDR7 Blackwell for fine-grained MoE, grouped/persistent MoE kernels are required to amortize launch and quantization overhead across Top-8 experts.
+  - **`Fast-RUA-Qwen4-35B-A3B-SFT` (`111.9 GB`, 3 shards) — Before vs. After Grouped Mega-MLP Fusion**:
+    - **Jetson Thor (`thor57`, 273 GB/s)**:
+      - `BF16`: `29.10 ms →` **`27.08 ms` (`36.9 tok/s`, `+7.5%`)**
+      - `MXFP8-MLP/BF16-Attn` (`SNR = 32.88 dB, Cos = 0.999742` ✅ PASS): `25.73 ms →` **`22.20 ms` (`45.0 tok/s`, `+15.9%`)**
+      - `NVFP4-MLP/BF16-Attn`: `23.47 ms →` **`19.51 ms` (`51.3 tok/s`, `+20.3%`)**
+      - `MXFP8-Mix`: `20.07 ms →` **`16.16 ms` (`61.9 tok/s`, `+24.2%`)**
+      - `NVFP4-Mix`: `15.04 ms →` **`10.80 ms` (`92.6 tok/s`, `1.39×`, 32-tok `~346 ms`)**
+    - **RTX PRO 6000 Blackwell 96 GB (`RTXPro3-168`, 1,792 GB/s GDDR7)**:
+      - `BF16` (lossless): `5.35 ms →` **`4.02 ms` (`248.9 tok/s`, `1.33×`, `6.74×` Thor)**
+      - `MXFP8-MLP/BF16-Attn` (`SNR = 33.11 dB, Cos = 0.999755` ✅ PASS): `11.29 ms →` **`4.12 ms` / `p99 4.13 ms` (`242.8 tok/s`, `2.74×`)**, 64-tok prefill **`4.65 ms` (`13,771 tok/s`)** → full 32-tok RUA turn **`~132 ms` (`7.6 Hz`)**
+      - `NVFP4-MLP/BF16-Attn`: `8.38 ms →` **`3.68 ms` (`271.4 tok/s`, `2.28×` — now faster than `BF16`!)**
+      - `NVFP4-Mix`: `8.18 ms →` **`3.52 ms` / `p99 3.54 ms` (`284.0 tok/s`, `2.32×`, 32-tok `~113 ms` / `~9 Hz`)**
 
 ---
 

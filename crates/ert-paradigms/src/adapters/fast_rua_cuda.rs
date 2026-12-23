@@ -36,6 +36,18 @@ pub enum FastRuaPrecision {
 
 impl FastRuaPrecision {
     pub fn from_env() -> Self {
+        if let Ok(raw) = std::env::var("FAST_RUA_PRECISION") {
+            let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+            match norm.as_str() {
+                "bf16" => return Self::Bf16,
+                "mxfp8_mlp_bf16_attn" | "mxfp8_gate" => return Self::Mxfp8MlpBf16Attn,
+                "nvfp4_mlp_bf16_attn" | "nvfp4_gate" => return Self::Nvfp4MlpBf16Attn,
+                "mxfp8_mix" | "mxfp8" => return Self::Mxfp8Mix,
+                "nvfp4_mlp_mxfp8_attn" | "nvfp4_hybrid" => return Self::Nvfp4MlpMxfp8Attn,
+                "nvfp4_mix" | "nvfp4" => return Self::Nvfp4Mix,
+                _ => {}
+            }
+        }
         if std::env::var("ERT_USE_NVFP4_GATE").map(|v| v == "1").unwrap_or(false) {
             Self::Nvfp4MlpBf16Attn
         } else if std::env::var("ERT_USE_NVFP4_HYBRID").map(|v| v == "1").unwrap_or(false) {
@@ -671,23 +683,21 @@ pub struct FastRuaMoeDims {
     pub full_kv_dim: usize,
 }
 
-struct MoeExpertBank {
-    gate_up: Vec<FastRuaLinear>,
-    down: Vec<FastRuaLinear>,
-}
-
 struct FastRuaMoeLayer {
     in_norm: CudaSlice<f32>,
     post_norm: CudaSlice<f32>,
     attn: AttnBranch,
     router_w: CudaSlice<half::bf16>,
-    shared_gate_up: FastRuaLinear,
-    shared_down: FastRuaLinear,
-    active_experts: MoeExpertBank,
+    /// Grouped Mega-MLP: concatenates 1 shared expert + Top-K active routed experts
+    /// vertically into `[2 * (shared_i + top_k * moe_i), H]` so all 9 experts execute
+    /// in ONE `cuBLASLt` GEMM + ONE `swiglu_packed` + ONE `down` GEMM (9× fewer launches).
+    fused_moe_gate_up: FastRuaLinear,
+    fused_moe_down: FastRuaLinear,
 }
 
-/// Real-weight **Qwen3.5-35B-A3B MoE** CUDA decoder (40 layers, 256 experts, Top-8 active + 1 shared)
-/// with FP32/BF16 router, Blackwell MXFP8-Mix & 4-bit NVFP4-Mix, shared-input quant reuse, and `CudaGraph`.
+/// Real-weight **Qwen3.5-35B-A3B / Qwen4-35B-A3B MoE** CUDA decoder (40 layers, 256 experts,
+/// Top-8 active + 1 shared) with FP32/BF16 router, Grouped-GEMM Mega-MLP fusion (9× fewer
+/// kernel launches), Blackwell MXFP8 & 4-bit NVFP4, shared-input quant reuse, and `CudaGraph`.
 pub struct FastRuaMoe35BCuda {
     pub dims: FastRuaMoeDims,
     tokens: usize,
@@ -701,8 +711,6 @@ pub struct FastRuaMoe35BCuda {
     v_buf: CudaSlice<half::bf16>,
     attn_out: CudaSlice<half::bf16>,
     router_logits: CudaSlice<half::bf16>,
-    shared_gate_up_buf: CudaSlice<half::bf16>,
-    shared_act_buf: CudaSlice<half::bf16>,
     moe_gate_up_buf: CudaSlice<half::bf16>,
     moe_act_buf: CudaSlice<half::bf16>,
     mlp_out: CudaSlice<half::bf16>,
@@ -815,38 +823,49 @@ impl FastRuaMoe35BCuda {
             let (_, router_w) = archive
                 .upload_bf16(&format!("{p}.mlp.gate.weight"), rt)
                 .map_err(|e| format!("{e}"))?;
-            let shared_gate_up = upload_fused_gate_up(
-                archive,
-                &format!("{p}.mlp.shared_expert.gate_proj.weight"),
-                &format!("{p}.mlp.shared_expert.up_proj.weight"),
-                lp_mlp,
-                rt,
-            )?;
-            let shared_down = upload_named_linear(
-                archive,
-                &format!("{p}.mlp.shared_expert.down_proj.weight"),
-                lp_mlp,
-                rt,
-            )?;
 
-            let mut gate_up = Vec::with_capacity(dims.top_k);
-            let mut down = Vec::with_capacity(dims.top_k);
+            // Grouped Mega-MLP Fusion: pack 1 shared expert + Top-K active routed experts
+            // into ONE `[2 * fused_i, H]` GateUp matrix and ONE `[H, fused_i]` Down matrix.
+            let fused_i = dims.shared_i + dims.top_k * dims.moe_i;
+            let mut gu_gates = Vec::with_capacity(2 * fused_i * dims.hidden);
+            let mut gu_ups = Vec::with_capacity(fused_i * dims.hidden);
+            let mut dn_fused = vec![0.0_f32; dims.hidden * fused_i];
+
+            let (_, sh_g) = archive
+                .load_f32(&format!("{p}.mlp.shared_expert.gate_proj.weight"))
+                .map_err(|e| format!("{e}"))?;
+            let (_, sh_u) = archive
+                .load_f32(&format!("{p}.mlp.shared_expert.up_proj.weight"))
+                .map_err(|e| format!("{e}"))?;
+            let (_, sh_d) = archive
+                .load_f32(&format!("{p}.mlp.shared_expert.down_proj.weight"))
+                .map_err(|e| format!("{e}"))?;
+            gu_gates.extend_from_slice(&sh_g);
+            gu_ups.extend_from_slice(&sh_u);
+            for r in 0..dims.hidden {
+                dn_fused[r * fused_i..r * fused_i + dims.shared_i]
+                    .copy_from_slice(&sh_d[r * dims.shared_i..(r + 1) * dims.shared_i]);
+            }
+
             if is_qwen4 {
                 // Qwen4-MoE stores each expert unpacked: stream ONLY active top-k experts!
                 for e in 0..dims.top_k {
-                    gate_up.push(upload_fused_gate_up(
-                        archive,
-                        &format!("{p}.mlp.experts.{e}.gate_proj.weight"),
-                        &format!("{p}.mlp.experts.{e}.up_proj.weight"),
-                        lp_mlp,
-                        rt,
-                    )?);
-                    down.push(upload_named_linear(
-                        archive,
-                        &format!("{p}.mlp.experts.{e}.down_proj.weight"),
-                        lp_mlp,
-                        rt,
-                    )?);
+                    let (_, eg) = archive
+                        .load_f32(&format!("{p}.mlp.experts.{e}.gate_proj.weight"))
+                        .map_err(|e| format!("{e}"))?;
+                    let (_, eu) = archive
+                        .load_f32(&format!("{p}.mlp.experts.{e}.up_proj.weight"))
+                        .map_err(|e| format!("{e}"))?;
+                    let (_, ed) = archive
+                        .load_f32(&format!("{p}.mlp.experts.{e}.down_proj.weight"))
+                        .map_err(|e| format!("{e}"))?;
+                    gu_gates.extend_from_slice(&eg);
+                    gu_ups.extend_from_slice(&eu);
+                    let col0 = dims.shared_i + e * dims.moe_i;
+                    for r in 0..dims.hidden {
+                        dn_fused[r * fused_i + col0..r * fused_i + col0 + dims.moe_i]
+                            .copy_from_slice(&ed[r * dims.moe_i..(r + 1) * dims.moe_i]);
+                    }
                 }
             } else {
                 let (_, gu_all) = archive
@@ -855,33 +874,33 @@ impl FastRuaMoe35BCuda {
                 let (_, dn_all) = archive
                     .load_f32(&format!("{p}.mlp.experts.down_proj"))
                     .map_err(|e| format!("{e}"))?;
-                let gu_stride = 2 * dims.moe_i * dims.hidden;
+                let gu_half = dims.moe_i * dims.hidden;
+                let gu_stride = 2 * gu_half;
                 let dn_stride = dims.hidden * dims.moe_i;
                 for e in 0..dims.top_k {
-                    gate_up.push(upload_slice_linear(
-                        &gu_all[e * gu_stride..(e + 1) * gu_stride],
-                        2 * dims.moe_i,
-                        dims.hidden,
-                        lp_mlp,
-                        rt,
-                    )?);
-                    down.push(upload_slice_linear(
-                        &dn_all[e * dn_stride..(e + 1) * dn_stride],
-                        dims.hidden,
-                        dims.moe_i,
-                        lp_mlp,
-                        rt,
-                    )?);
+                    let base_gu = e * gu_stride;
+                    gu_gates.extend_from_slice(&gu_all[base_gu..base_gu + gu_half]);
+                    gu_ups.extend_from_slice(&gu_all[base_gu + gu_half..base_gu + gu_stride]);
+                    let ed = &dn_all[e * dn_stride..(e + 1) * dn_stride];
+                    let col0 = dims.shared_i + e * dims.moe_i;
+                    for r in 0..dims.hidden {
+                        dn_fused[r * fused_i + col0..r * fused_i + col0 + dims.moe_i]
+                            .copy_from_slice(&ed[r * dims.moe_i..(r + 1) * dims.moe_i]);
+                    }
                 }
             }
+            gu_gates.extend_from_slice(&gu_ups);
+            let fused_moe_gate_up =
+                upload_slice_linear(&gu_gates, 2 * fused_i, dims.hidden, lp_mlp, rt)?;
+            let fused_moe_down =
+                upload_slice_linear(&dn_fused, dims.hidden, fused_i, lp_mlp, rt)?;
             layers.push(FastRuaMoeLayer {
                 in_norm,
                 post_norm,
                 attn,
                 router_w,
-                shared_gate_up,
-                shared_down,
-                active_experts: MoeExpertBank { gate_up, down },
+                fused_moe_gate_up,
+                fused_moe_down,
             });
         }
         let final_norm_name = if is_qwen4 {
@@ -890,8 +909,9 @@ impl FastRuaMoe35BCuda {
             format!("{base_pref}.norm.weight")
         };
         let final_norm = up_f32(&final_norm_name)?;
+        let fused_i = dims.shared_i + dims.top_k * dims.moe_i;
         let max_qkv = dims.linear_qkv_dim.max(dims.full_q_dim);
-        let max_k = dims.attn_out_dim.max(dims.hidden).max(dims.shared_i).max(dims.moe_i);
+        let max_k = dims.attn_out_dim.max(dims.hidden).max(fused_i);
         let max_sc = CudaRuntime::mxfp8_swizzled_scale_len(tokens, max_k)
             .max(CudaRuntime::nvfp4_swizzled_scale_len(tokens, max_k));
         let alloc_bf16 = |n: usize| s.alloc_zeros::<half::bf16>(n).map_err(|e| format!("alloc: {e}"));
@@ -911,10 +931,8 @@ impl FastRuaMoe35BCuda {
             v_buf: alloc_bf16(tokens * dims.full_kv_dim)?,
             attn_out: alloc_bf16(tokens * dims.hidden)?,
             router_logits: alloc_bf16(tokens * dims.num_experts)?,
-            shared_gate_up_buf: alloc_bf16(tokens * 2 * dims.shared_i)?,
-            shared_act_buf: alloc_bf16(tokens * dims.shared_i)?,
-            moe_gate_up_buf: alloc_bf16(tokens * 2 * dims.moe_i)?,
-            moe_act_buf: alloc_bf16(tokens * dims.moe_i)?,
+            moe_gate_up_buf: alloc_bf16(tokens * 2 * fused_i)?,
+            moe_act_buf: alloc_bf16(tokens * fused_i)?,
             mlp_out: alloc_bf16(tokens * dims.hidden)?,
             out_f32: alloc_f32(tokens * dims.hidden)?,
             q_x: alloc_u8(tokens * max_k)?,
@@ -983,19 +1001,13 @@ impl FastRuaMoe35BCuda {
             // 1. MoE Router (BF16/FP32)
             rt.linear_bf16(&self.h_norm, &lw.router_w, None, &mut self.router_logits, t, d.hidden, d.num_experts)?;
 
-            // 2. Shared Expert (fused Gate+Up)
-            FastRuaQwen35Cuda::run_linear(rt, kernels, &self.h_norm, &mut self.q_x, &mut self.q_x_scales, &lw.shared_gate_up, &mut self.shared_gate_up_buf, t, d.hidden, 2 * d.shared_i, true)?;
-            kernels.swiglu_packed_bf16_fp32acc_cuda(&self.shared_gate_up_buf, &mut self.shared_act_buf, t, d.shared_i).map_err(map_k)?;
-            FastRuaQwen35Cuda::run_linear(rt, kernels, &self.shared_act_buf, &mut self.q_x, &mut self.q_x_scales, &lw.shared_down, &mut self.mlp_out, t, d.shared_i, d.hidden, true)?;
+            // 2. Grouped Mega-MLP: 1 Shared Expert + Top-8 Routed Experts fused into
+            //    ONE GateUp GEMM + ONE SwiGLU + ONE Down GEMM + ONE residual Add (9× fewer launches).
+            let fused_i = d.shared_i + d.top_k * d.moe_i;
+            FastRuaQwen35Cuda::run_linear(rt, kernels, &self.h_norm, &mut self.q_x, &mut self.q_x_scales, &lw.fused_moe_gate_up, &mut self.moe_gate_up_buf, t, d.hidden, 2 * fused_i, true)?;
+            kernels.swiglu_packed_bf16_fp32acc_cuda(&self.moe_gate_up_buf, &mut self.moe_act_buf, t, fused_i).map_err(map_k)?;
+            FastRuaQwen35Cuda::run_linear(rt, kernels, &self.moe_act_buf, &mut self.q_x, &mut self.q_x_scales, &lw.fused_moe_down, &mut self.mlp_out, t, fused_i, d.hidden, true)?;
             kernels.add_bf16_to_f32_inplace_cuda(&mut self.h, &self.mlp_out, t * d.hidden).map_err(map_k)?;
-
-            // 3. Top-8 Active Routed Experts
-            for e in 0..d.top_k {
-                FastRuaQwen35Cuda::run_linear(rt, kernels, &self.h_norm, &mut self.q_x, &mut self.q_x_scales, &lw.active_experts.gate_up[e], &mut self.moe_gate_up_buf, t, d.hidden, 2 * d.moe_i, true)?;
-                kernels.swiglu_packed_bf16_fp32acc_cuda(&self.moe_gate_up_buf, &mut self.moe_act_buf, t, d.moe_i).map_err(map_k)?;
-                FastRuaQwen35Cuda::run_linear(rt, kernels, &self.moe_act_buf, &mut self.q_x, &mut self.q_x_scales, &lw.active_experts.down[e], &mut self.mlp_out, t, d.moe_i, d.hidden, true)?;
-                kernels.add_bf16_to_f32_inplace_cuda(&mut self.h, &self.mlp_out, t * d.hidden).map_err(map_k)?;
-            }
         }
         kernels
             .rmsnorm_f32_to_bf16_cuda(&self.h, &self.final_norm, &mut self.h_norm, t, d.hidden, 1e-6)
