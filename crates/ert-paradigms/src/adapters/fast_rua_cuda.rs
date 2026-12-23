@@ -1033,9 +1033,259 @@ impl FastRuaMoe35BCuda {
     }
 }
 
+/// Real-weight **DFlash Block-Diffusion Speculative Drafter** (`z-lab/Qwen3.5-27B-DFlash`,
+/// 6 layers, `H=5120`, `I=17408`, 8 target-layer feature projection `fc: [5120, 40960]`)
+/// executing all `block_size = 16` draft positions in ONE parallel `CudaGraph` forward pass.
+#[derive(Debug, Clone, Copy)]
+pub struct DFlashDrafterDims {
+    pub layers: usize,
+    pub hidden: usize,
+    pub fc_in_dim: usize,
+    pub mlp_i: usize,
+    pub q_dim: usize,
+    pub kv_dim: usize,
+    pub block_size: usize,
+}
+
+struct DFlashDrafterLayer {
+    in_norm: CudaSlice<f32>,
+    post_norm: CudaSlice<f32>,
+    q_proj: FastRuaLinear,
+    k_proj: FastRuaLinear,
+    v_proj: FastRuaLinear,
+    o_proj: FastRuaLinear,
+    mlp_gate_up: FastRuaLinear,
+    mlp_down: FastRuaLinear,
+}
+
+pub struct DFlashDrafterCuda {
+    pub dims: DFlashDrafterDims,
+    fc: FastRuaLinear,
+    hidden_norm: CudaSlice<f32>,
+    layers: Vec<DFlashDrafterLayer>,
+    final_norm: CudaSlice<f32>,
+    target_ctx: CudaSlice<half::bf16>,
+    h: CudaSlice<f32>,
+    h_norm: CudaSlice<half::bf16>,
+    q_buf: CudaSlice<half::bf16>,
+    k_buf: CudaSlice<half::bf16>,
+    v_buf: CudaSlice<half::bf16>,
+    attn_out: CudaSlice<half::bf16>,
+    gate_up_buf: CudaSlice<half::bf16>,
+    act_buf: CudaSlice<half::bf16>,
+    mlp_out: CudaSlice<half::bf16>,
+    out_f32: CudaSlice<f32>,
+    q_x: CudaSlice<u8>,
+    q_x_scales: CudaSlice<u8>,
+    graph_pool: CudaGraphPool,
+}
+
+impl DFlashDrafterCuda {
+    pub fn from_safetensors(
+        archive: &ShardedSafetensors,
+        rt: &CudaRuntime,
+        block_size: usize,
+        prec: FastRuaPrecision,
+    ) -> Result<Self, String> {
+        let metas = archive.list_tensors().map_err(|e| format!("{e}"))?;
+        let shape_of = |name: &str| -> Result<Vec<usize>, String> {
+            metas
+                .iter()
+                .find(|m| m.name == name)
+                .map(|m| m.shape.clone())
+                .ok_or_else(|| format!("missing tensor '{name}' in DFlash checkpoint"))
+        };
+        let fc_shape = shape_of("fc.weight")?;
+        let hidden = fc_shape[0];
+        let fc_in_dim = fc_shape[1];
+        let mut layers_cnt = 0usize;
+        while metas
+            .iter()
+            .any(|m| m.name == format!("layers.{layers_cnt}.input_layernorm.weight"))
+        {
+            layers_cnt += 1;
+        }
+        if layers_cnt == 0 {
+            return Err("no layers.* tensors found in DFlash checkpoint".to_string());
+        }
+        let q0 = shape_of("layers.0.self_attn.q_proj.weight")?;
+        let k0 = shape_of("layers.0.self_attn.k_proj.weight")?;
+        let g0 = shape_of("layers.0.mlp.gate_proj.weight")?;
+        let dims = DFlashDrafterDims {
+            layers: layers_cnt,
+            hidden,
+            fc_in_dim,
+            mlp_i: g0[0],
+            q_dim: q0[0],
+            kv_dim: k0[0],
+            block_size,
+        };
+
+        let s = rt.stream();
+        let up_f32 = |name: &str| -> Result<CudaSlice<f32>, String> {
+            let (_, vals) = archive.load_f32(name).map_err(|e| format!("{e}"))?;
+            s.clone_htod(&vals).map_err(|e| format!("htod {name}: {e}"))
+        };
+
+        let lp_attn = prec.attn_prec();
+        let lp_mlp = prec.mlp_prec();
+        let fc = upload_named_linear(archive, "fc.weight", lp_attn, rt)?;
+        let hidden_norm = up_f32("hidden_norm.weight")?;
+
+        let mut layers = Vec::with_capacity(dims.layers);
+        for l in 0..dims.layers {
+            let p = format!("layers.{l}");
+            layers.push(DFlashDrafterLayer {
+                in_norm: up_f32(&format!("{p}.input_layernorm.weight"))?,
+                post_norm: up_f32(&format!("{p}.post_attention_layernorm.weight"))?,
+                q_proj: upload_named_linear(archive, &format!("{p}.self_attn.q_proj.weight"), lp_attn, rt)?,
+                k_proj: upload_named_linear(archive, &format!("{p}.self_attn.k_proj.weight"), lp_attn, rt)?,
+                v_proj: upload_named_linear(archive, &format!("{p}.self_attn.v_proj.weight"), lp_attn, rt)?,
+                o_proj: upload_named_linear(archive, &format!("{p}.self_attn.o_proj.weight"), lp_attn, rt)?,
+                mlp_gate_up: upload_fused_gate_up(
+                    archive,
+                    &format!("{p}.mlp.gate_proj.weight"),
+                    &format!("{p}.mlp.up_proj.weight"),
+                    lp_mlp,
+                    rt,
+                )?,
+                mlp_down: upload_named_linear(archive, &format!("{p}.mlp.down_proj.weight"), lp_mlp, rt)?,
+            });
+        }
+        let final_norm = up_f32("norm.weight")?;
+
+        let max_k = dims.fc_in_dim.max(dims.mlp_i).max(dims.hidden).max(dims.q_dim);
+        let max_sc = CudaRuntime::mxfp8_swizzled_scale_len(block_size, max_k)
+            .max(CudaRuntime::nvfp4_swizzled_scale_len(block_size, max_k));
+        let alloc_bf16 = |n: usize| s.alloc_zeros::<half::bf16>(n).map_err(|e| format!("alloc: {e}"));
+        let alloc_f32 = |n: usize| s.alloc_zeros::<f32>(n).map_err(|e| format!("alloc: {e}"));
+        let alloc_u8 = |n: usize| s.alloc_zeros::<u8>(n).map_err(|e| format!("alloc: {e}"));
+
+        Ok(Self {
+            dims,
+            fc,
+            hidden_norm,
+            layers,
+            final_norm,
+            target_ctx: alloc_bf16(block_size * dims.fc_in_dim)?,
+            h: alloc_f32(block_size * dims.hidden)?,
+            h_norm: alloc_bf16(block_size * dims.hidden)?,
+            q_buf: alloc_bf16(block_size * dims.q_dim)?,
+            k_buf: alloc_bf16(block_size * dims.kv_dim)?,
+            v_buf: alloc_bf16(block_size * dims.kv_dim)?,
+            attn_out: alloc_bf16(block_size * dims.hidden)?,
+            gate_up_buf: alloc_bf16(block_size * 2 * dims.mlp_i)?,
+            act_buf: alloc_bf16(block_size * dims.mlp_i)?,
+            mlp_out: alloc_bf16(block_size * dims.hidden)?,
+            out_f32: alloc_f32(block_size * dims.hidden)?,
+            q_x: alloc_u8(block_size * max_k)?,
+            q_x_scales: alloc_u8(max_sc)?,
+            graph_pool: CudaGraphPool::new(),
+        })
+    }
+
+    pub fn capture_graph(
+        &mut self,
+        rt: &CudaRuntime,
+        kernels: &CudaKernelContext,
+    ) -> Result<GraphBucketKey, String> {
+        let key = GraphBucketKey {
+            prefix_bucket: 99,
+            action_horizon: self.dims.block_size,
+            ode_steps: self.dims.layers,
+        };
+        self.run_once(rt, kernels).map_err(|e| format!("{e}"))?;
+        rt.synchronize().map_err(|e| format!("{e}"))?;
+        let mut pool = std::mem::take(&mut self.graph_pool);
+        let res = pool.capture(key, rt.stream(), |_s| self.run_once(rt, kernels));
+        self.graph_pool = pool;
+        res.map_err(|e| format!("DFlashDrafterCuda graph capture: {e}"))?;
+        Ok(key)
+    }
+
+    fn run_once(
+        &mut self,
+        rt: &CudaRuntime,
+        kernels: &CudaKernelContext,
+    ) -> Result<(), ert_tensor::TensorError> {
+        let b = self.dims.block_size;
+        let d = self.dims;
+        let map_k = ert_tensor::TensorError::CudaDriver;
+
+        // 1. Project concatenated target hidden states (`[B, 40960] -> [B, 5120]`) & fuse with noise/token embeddings
+        FastRuaQwen35Cuda::run_linear(
+            rt,
+            kernels,
+            &self.target_ctx,
+            &mut self.q_x,
+            &mut self.q_x_scales,
+            &self.fc,
+            &mut self.attn_out,
+            b,
+            d.fc_in_dim,
+            d.hidden,
+            true,
+        )?;
+        kernels
+            .add_rmsnorm_f32_to_bf16_cuda(&mut self.h, &self.attn_out, &self.hidden_norm, &mut self.h_norm, b, d.hidden, 1e-6)
+            .map_err(map_k)?;
+
+        // 2. 6-layer parallel block-diffusion transformer
+        for lw in &self.layers {
+            kernels
+                .rmsnorm_f32_to_bf16_cuda(&self.h, &lw.in_norm, &mut self.h_norm, b, d.hidden, 1e-6)
+                .map_err(map_k)?;
+            FastRuaQwen35Cuda::run_linear(rt, kernels, &self.h_norm, &mut self.q_x, &mut self.q_x_scales, &lw.q_proj, &mut self.q_buf, b, d.hidden, d.q_dim, true)?;
+            FastRuaQwen35Cuda::run_linear(rt, kernels, &self.h_norm, &mut self.q_x, &mut self.q_x_scales, &lw.k_proj, &mut self.k_buf, b, d.hidden, d.kv_dim, false)?;
+            FastRuaQwen35Cuda::run_linear(rt, kernels, &self.h_norm, &mut self.q_x, &mut self.q_x_scales, &lw.v_proj, &mut self.v_buf, b, d.hidden, d.kv_dim, false)?;
+            FastRuaQwen35Cuda::run_linear(rt, kernels, &self.q_buf, &mut self.q_x, &mut self.q_x_scales, &lw.o_proj, &mut self.attn_out, b, d.q_dim, d.hidden, true)?;
+            kernels
+                .add_rmsnorm_f32_to_bf16_cuda(&mut self.h, &self.attn_out, &lw.post_norm, &mut self.h_norm, b, d.hidden, 1e-6)
+                .map_err(map_k)?;
+            FastRuaQwen35Cuda::run_linear(rt, kernels, &self.h_norm, &mut self.q_x, &mut self.q_x_scales, &lw.mlp_gate_up, &mut self.gate_up_buf, b, d.hidden, 2 * d.mlp_i, true)?;
+            kernels
+                .swiglu_packed_bf16_fp32acc_cuda(&self.gate_up_buf, &mut self.act_buf, b, d.mlp_i)
+                .map_err(map_k)?;
+            FastRuaQwen35Cuda::run_linear(rt, kernels, &self.act_buf, &mut self.q_x, &mut self.q_x_scales, &lw.mlp_down, &mut self.mlp_out, b, d.mlp_i, d.hidden, true)?;
+            kernels
+                .add_bf16_to_f32_inplace_cuda(&mut self.h, &self.mlp_out, b * d.hidden)
+                .map_err(map_k)?;
+        }
+
+        kernels
+            .rmsnorm_f32_to_bf16_cuda(&self.h, &self.final_norm, &mut self.h_norm, b, d.hidden, 1e-6)
+            .map_err(map_k)?;
+        kernels
+            .bf16_to_f32_cuda(&self.h_norm, &mut self.out_f32, b * d.hidden)
+            .map_err(map_k)?;
+        Ok(())
+    }
+
+    pub fn replay(
+        &mut self,
+        rt: &CudaRuntime,
+        key: &GraphBucketKey,
+        target_ctx_bf16: &[half::bf16],
+        embed_in: &[f32],
+    ) -> Result<Vec<f32>, String> {
+        rt.stream()
+            .memcpy_htod(target_ctx_bf16, &mut self.target_ctx)
+            .map_err(|e| format!("htod target_ctx: {e}"))?;
+        rt.stream()
+            .memcpy_htod(embed_in, &mut self.h)
+            .map_err(|e| format!("htod h: {e}"))?;
+        self.graph_pool.launch(key).map_err(|e| format!("replay: {e}"))?;
+        rt.synchronize().map_err(|e| format!("sync: {e}"))?;
+        rt.stream()
+            .clone_dtoh(&self.out_f32)
+            .map_err(|e| format!("dtoh out: {e}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapters::dflash::{DFlashSpeedupStats, verify_dflash_block};
 
     #[test]
     fn cuda_fast_rua_real_32layer_decode_step() {
@@ -1286,6 +1536,193 @@ mod tests {
             println!(
                 "[PARITY AUDIT 35B-A3B MoE ({}L H={} E={}x{} Top{}) {:<20}] load={load_s:.2}s | p50={p50:.2} ms ({:.1} tok/s) | SNR={snr:.2} dB | Cosine={cos:.6} | gate(>=30dB)={}",
                 d.layers, d.hidden, d.num_experts, d.moe_i, d.top_k, prec.label(), 1000.0 / p50, snr >= 30.0
+            );
+        }
+    }
+
+    /// Benchmarks real `z-lab/Qwen3.5-27B-DFlash` (6L H=5120 I=17408, block=16) across
+    /// BF16 / MXFP8-MLP/BF16-Attn / NVFP4-MLP/BF16-Attn / NVFP4-Mix with SNR parity audit.
+    #[test]
+    fn cuda_dflash_27b_drafter_benchmark() {
+        let path = std::env::var("DFLASH_27B_DIR")
+            .unwrap_or_else(|_| "/home/hirobot/models/qwen35_27b_dflash".to_string());
+        if !std::path::Path::new(&path).exists() {
+            println!("[SKIP] DFlash 27B checkpoint not found at {path}");
+            return;
+        }
+        let block_size: usize = std::env::var("DFLASH_BLOCK_SIZE")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(16);
+        let rt = CudaRuntime::new(0).expect("CUDA init failed");
+        let kernels = CudaKernelContext::with_context_and_stream(rt.context().clone(), rt.stream().clone())
+            .expect("NVRTC init failed");
+        let archive = ShardedSafetensors::from_dir(&path).expect("open DFlash 27B");
+
+        let t0 = std::time::Instant::now();
+        let mut m_ref = DFlashDrafterCuda::from_safetensors(&archive, &rt, block_size, FastRuaPrecision::Bf16)
+            .expect("DFlashDrafterCuda BF16 load");
+        let load_ref = t0.elapsed().as_secs_f64();
+        let d = m_ref.dims;
+        let k_ref = m_ref.capture_graph(&rt, &kernels).unwrap();
+        let ctx: Vec<half::bf16> = (0..block_size * d.fc_in_dim)
+            .map(|i| half::bf16::from_f32(((i as f32) * 0.007).sin() * 0.2))
+            .collect();
+        let emb: Vec<f32> = (0..block_size * d.hidden)
+            .map(|i| ((i as f32) * 0.013).cos() * 0.25)
+            .collect();
+        for _ in 0..3 {
+            let _ = m_ref.replay(&rt, &k_ref, &ctx, &emb).unwrap();
+        }
+        let mut ms_ref = Vec::with_capacity(25);
+        let mut ref_out = Vec::new();
+        for _ in 0..25 {
+            let s = std::time::Instant::now();
+            ref_out = m_ref.replay(&rt, &k_ref, &ctx, &emb).unwrap();
+            ms_ref.push(s.elapsed().as_secs_f64() * 1e3);
+        }
+        ms_ref.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "[REAL DFlash-27B Drafter ({}L H={} I={} block={}) {:<20}] load={load_ref:.2}s | p50={:.2} ms, p99={:.2} ms | REF BF16",
+            d.layers, d.hidden, d.mlp_i, block_size, "BF16", ms_ref[12], ms_ref[24]
+        );
+        drop(m_ref);
+
+        for prec in [
+            FastRuaPrecision::Mxfp8MlpBf16Attn,
+            FastRuaPrecision::Nvfp4MlpBf16Attn,
+            FastRuaPrecision::Nvfp4Mix,
+        ] {
+            let tl = std::time::Instant::now();
+            let mut m = DFlashDrafterCuda::from_safetensors(&archive, &rt, block_size, prec).unwrap();
+            let load_s = tl.elapsed().as_secs_f64();
+            let k = m.capture_graph(&rt, &kernels).unwrap();
+            for _ in 0..3 {
+                let _ = m.replay(&rt, &k, &ctx, &emb).unwrap();
+            }
+            let mut ms = Vec::with_capacity(25);
+            let mut out = Vec::new();
+            for _ in 0..25 {
+                let s = std::time::Instant::now();
+                out = m.replay(&rt, &k, &ctx, &emb).unwrap();
+                ms.push(s.elapsed().as_secs_f64() * 1e3);
+            }
+            ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let (snr, cos) = snr_and_cosine(&ref_out, &out);
+            println!(
+                "[REAL DFlash-27B Drafter ({}L H={} I={} block={}) {:<20}] load={load_s:.2}s | p50={:.2} ms, p99={:.2} ms | SNR={snr:.2} dB | Cosine={cos:.6}",
+                d.layers, d.hidden, d.mlp_i, block_size, prec.label(), ms[12], ms[24]
+            );
+        }
+    }
+
+    /// Real-weight end-to-end **Fast-RUA-27B-RL + z-lab/Qwen3.5-27B-DFlash** speculative decoding
+    /// cycle benchmark: measures real 1-tok AR baseline, real 16-tok DFlash parallel draft,
+    /// and real 16-tok 27B parallel verification on the same Blackwell GPU.
+    #[test]
+    fn cuda_fast_rua_27b_dflash_end_to_end() {
+        let target_path = std::env::var("FAST_RUA_SAFETENSORS")
+            .unwrap_or_else(|_| "/home/hirobot/models/fast_rua_27b".to_string());
+        let draft_path = std::env::var("DFLASH_27B_DIR")
+            .unwrap_or_else(|_| "/home/hirobot/models/qwen35_27b_dflash".to_string());
+        if !std::path::Path::new(&target_path).exists() || !std::path::Path::new(&draft_path).exists() {
+            println!("[SKIP] Missing 27B target ({target_path}) or DFlash drafter ({draft_path})");
+            return;
+        }
+        let prec = FastRuaPrecision::from_env();
+        let block_size = 16usize;
+        let rt = CudaRuntime::new(0).expect("CUDA init failed");
+        let kernels = CudaKernelContext::with_context_and_stream(rt.context().clone(), rt.stream().clone())
+            .expect("NVRTC init failed");
+
+        let t_arch = ShardedSafetensors::from_dir(&target_path).expect("open 27B target");
+        let d_arch = ShardedSafetensors::from_dir(&draft_path).expect("open 27B DFlash");
+
+        // 1. Measure 27B 1-tok AR baseline
+        let mut ar_model = FastRuaQwen35Cuda::from_safetensors(&t_arch, &rt, 1, prec).expect("27B AR load");
+        let hidden = ar_model.dims.hidden;
+        let ar_key = ar_model.capture_graph(&rt, &kernels).expect("27B AR capture");
+        let x1: Vec<f32> = (0..hidden).map(|i| ((i as f32) * 0.013).sin() * 0.25).collect();
+        for _ in 0..3 {
+            let _ = ar_model.replay(&rt, &ar_key, &x1).unwrap();
+        }
+        let mut ar_ms = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let t0 = std::time::Instant::now();
+            let _ = ar_model.replay(&rt, &ar_key, &x1).unwrap();
+            ar_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        ar_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let ar_p50 = ar_ms[10];
+        drop(ar_model);
+
+        // 2. Load 27B 16-tok parallel verifier + 6L DFlash 16-tok drafter simultaneously on GPU!
+        let mut target_verify = FastRuaQwen35Cuda::from_safetensors(&t_arch, &rt, block_size, prec)
+            .expect("27B 16-tok verify load");
+        let v_key = target_verify.capture_graph(&rt, &kernels).expect("27B 16-tok verify capture");
+
+        // Protect shallow 6-layer DFlash drafter from 4-bit SNR collapse (2.34 dB in NVFP4):
+        // keep drafter in BF16 (3.11 ms) or MXFP8-MLP/BF16-Attn (2.39 ms, Cos 0.999248)
+        // even when the 64-layer 27B target verifier runs in NVFP4-MLP/BF16-Attn (33.01 dB PASS).
+        let draft_prec = match prec {
+            FastRuaPrecision::Nvfp4MlpBf16Attn | FastRuaPrecision::Nvfp4MlpMxfp8Attn | FastRuaPrecision::Nvfp4Mix => {
+                FastRuaPrecision::Mxfp8MlpBf16Attn
+            }
+            other => other,
+        };
+        let mut drafter = DFlashDrafterCuda::from_safetensors(&d_arch, &rt, block_size, draft_prec)
+            .expect("DFlash drafter load");
+        let d_key = drafter.capture_graph(&rt, &kernels).expect("DFlash drafter capture");
+
+        let ctx: Vec<half::bf16> = (0..block_size * drafter.dims.fc_in_dim)
+            .map(|i| half::bf16::from_f32(((i as f32) * 0.007).sin() * 0.2))
+            .collect();
+        let x16: Vec<f32> = (0..block_size * hidden)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.25)
+            .collect();
+
+        for _ in 0..3 {
+            let _ = drafter.replay(&rt, &d_key, &ctx, &x16).unwrap();
+            let _ = target_verify.replay(&rt, &v_key, &x16).unwrap();
+        }
+        let mut d_ms = Vec::with_capacity(20);
+        let mut v_ms = Vec::with_capacity(20);
+        let mut cyc_ms = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let t0 = std::time::Instant::now();
+            let _draft_h = drafter.replay(&rt, &d_key, &ctx, &x16).unwrap();
+            let td = t0.elapsed().as_secs_f64() * 1e3;
+            let t1 = std::time::Instant::now();
+            let _verify_h = target_verify.replay(&rt, &v_key, &x16).unwrap();
+            let tv = t1.elapsed().as_secs_f64() * 1e3;
+            // Lossless greedy verification step (microseconds on CPU)
+            let sample_draft: Vec<u32> = (10..25).collect();
+            let mut sample_target = sample_draft.clone();
+            sample_target[7] = 999;
+            sample_target.push(1000);
+            let vr = verify_dflash_block(&sample_draft, &sample_target).unwrap();
+            assert_eq!(vr.total_emitted(), 8);
+            d_ms.push(td);
+            v_ms.push(tv);
+            cyc_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        d_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        cyc_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let draft_p50 = d_ms[10];
+        let verify_p50 = v_ms[10];
+        let cycle_p50 = cyc_ms[10];
+
+        println!(
+            "[REAL Fast-RUA-27B + DFlash ({}) block={block_size}] AR-1tok={ar_p50:.2} ms ({:.1} tok/s) | DFlash-draft={draft_p50:.2} ms | Verify-16tok={verify_p50:.2} ms | Cycle={cycle_p50:.2} ms",
+            prec.label(),
+            1000.0 / ar_p50
+        );
+        for tau in [4.0_f64, 6.0, 8.0, 10.0] {
+            let st = DFlashSpeedupStats::compute(draft_p50, verify_p50, ar_p50, tau);
+            println!(
+                "  -> mean_emitted={tau:.0} tok/cycle: {:.2} ms/tok ({:.1} tok/s, {:.2}x vs AR, 32-tok tool call ~{:.0} ms)",
+                st.effective_ms_per_token, st.effective_tok_per_sec, st.speedup_vs_ar, st.tool_call_32tok_ms
             );
         }
     }

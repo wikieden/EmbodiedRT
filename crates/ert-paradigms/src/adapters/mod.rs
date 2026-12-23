@@ -11,6 +11,7 @@
 pub mod act_edge;
 pub mod ar_vla;
 pub mod cosmos_policy;
+pub mod dflash;
 pub mod dreamzero;
 #[cfg(feature = "cuda-nvrtc")]
 pub mod fast_rua_cuda;
@@ -27,6 +28,7 @@ pub mod wam_cuda;
 pub use act_edge::{ActEdgeAdapter, ActEdgeFallbackRunner};
 pub use ar_vla::{OpenVlaOftAdapter, Pi0FastAdapter, SpeculativeArVlaRunner, SpeculativeDecodeOutput};
 pub use cosmos_policy::{CosmosPolicyAdapter, CosmosPolicyStepOutput, CosmosPolicyWamRunner};
+pub use dflash::{DFlashConfig, DFlashSpeedupStats, DFlashVerifyResult, verify_dflash_block};
 pub use dreamzero::{DreamZeroAdapter, DreamZeroStepOutput, DreamZeroWamRunner};
 pub use groot2::{BimanualActionStep, Groot2Adapter, Groot2Day1Runner};
 pub use groot_n17::GrootN17Adapter;
