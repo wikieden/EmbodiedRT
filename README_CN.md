@@ -27,8 +27,8 @@
 3. **训推一致性与 RL 门禁是一等公民**
    - 图像预处理训推同核（零像素差），Norm / Softmax / RoPE / Flow ODE 状态强制 FP32 累加。
    - 内置自动化分层漂移审计（`SNR ≥ 30 dB`、`Cosine ≥ 0.999`）与 **GRPO/PPO 同权重 `KL < 1e-3` 门禁**（`ert-parity`、`ert-cli audit`、`ert-py`），在真机上线或 RL Rollout 前自动拦截精度掉点。
-4. **一套纯 Rust 运行时覆盖全部 4 大具身范式**
-   - 原生插件化支持 **Flow Action Expert**（`SmolVLA`、`GR00T N1.7`、`π0.5`）、**Video WAM**（`Cosmos-Policy-2B`、`Motubrain 2.0 Nano`、`DreamZero`、`GR00T 2` Day-1 预留）、**AR VLA**（`OpenVLA-OFT`、`π0-FAST`）与 **Edge 小模型**（`ACT`）。
+4. **一套纯 Rust 运行时覆盖全部 5 大具身范式**
+   - 原生插件化支持 **Flow Action Expert**（`SmolVLA`、`GR00T N1.7`、`π0.5`）、**Video WAM**（`Cosmos-Policy-2B`、`Motubrain 2.0 Nano`、`DreamZero`、`GR00T 2` Day-1 预留）、**AR VLA**（`OpenVLA-OFT`、`π0-FAST`）、**Edge 小模型**（`ACT`）与 **Robot-Use Agent（RUA）**（`Fast-RUA` 4B/9B/27B/35B-A3B、`Native-RUA-9B`、`OpenRUA-Hybrid` —— `rua` 分支）。
 5. **默认纯 Rust 零依赖，可插拔硬件加速栈**
    - 默认构建**零 CMake、零 C++、零 LLVM、零 Python**，在 macOS Apple Silicon 与 Linux 上离线即编即测。
    - 按需启用 `CubeCL`（Mac Metal）、`cudarc` + NVRTC + Blackwell `cublasLt` `FP8` / 原生 Group-32 **`MXFP8` (`VEC32_UE8M0`)**、可选 `--features tensorrt`（TensorRT 10 + Jetson DLA）及无 GIL 的 Python 接口（`ert-py`）。
@@ -45,17 +45,17 @@ EmbodiedRT/
 ├── docker/                       # Jetson Thor (CUDA 13.2) 部署镜像
 ├── examples/                     # Python 6 行快速上手示例
 └── crates/
-    ├── ert-tensor/               # 静态显存池、单流 CudaGraphPool、cublasLt BF16/FP8/MXFP8
-    ├── ert-kernels/              # 训推同核预处理、FP32 累加 Norm/RoPE/Attention/ReGLU、--features cutile
-    ├── ert-kv/                   # PagedBlockTable、ZeroClonePrefixCache、FrozenKvWorkspace、RollingKvWindow
+    ├── ert-tensor/               # 静态显存池、单流 CudaGraphPool、cublasLt BF16/FP8/MXFP8/NVFP4、sm_count()
+    ├── ert-kernels/              # 训推同核预处理、FP32 累加 Norm、GateUp/SwiGLU、Add+RMSNorm、GPU 端量化、W4A16 NVFP4 GEMV
+    ├── ert-kv/                   # PagedBlockTable、ZeroClonePrefixCache、FrozenKvWorkspace、RollingKvWindow、StateVersionedMemory (RUA)
     ├── ert-parity/               # 分层 SNR/Cosine 门禁与 GRPO/PPO 同权重 RL KL 门禁
     ├── ert-bus/                  # 零拷贝 ShmCameraRing (DropOldest)、Zenoh/NITROS 描述符与跨芯片 <1MB/s 守卫
     ├── ert-trt-sys/              # 可选 --features tensorrt (TensorRT 10 enqueueV3 + Jetson DLA)
-    ├── ert-realtime/             # 50 Hz MultiDofRtcQueue、H >= d + R + M 预算校验、300 ms 看门狗与 TelemetryRing
-    ├── ert-orchestrator/         # P0–P2 优先级调度、CUDA MPS 配额与 DLA/NPU 异构排班
-    ├── ert-paradigms/            # 4 大范式执行器与 8+ 开源模型适配器
-    ├── ert-cli/                  # `embodiedrt` CLI (demo | audit | plan | soak | inspect)
-    └── ert-py/                   # 无 GIL PyO3 Python 绑定（不参与默认纯 Rust workspace 构建）
+    ├── ert-realtime/             # 50 Hz MultiDofRtcQueue、300 ms 看门狗、GuardedSubgoalExecutor (RUA) 与 TelemetryRing
+    ├── ert-orchestrator/         # P0–P2 优先级调度、CUDA MPS 配额、DLA/NPU 异构排班与 RUA 混合部署方案
+    ├── ert-paradigms/            # 5 大范式执行器、ModelRegistry、Fast-RUA CUDA (4B/9B/27B/35B-A3B MoE) 与 DFlash 投机解码
+    ├── ert-cli/                  # `embodiedrt` CLI (demo | audit | plan | soak | models | resolve | rua | rua-sim)
+    └── ert-py/                   # 无 GIL PyO3 Python 绑定（含 RuaRuntime，不参与默认纯 Rust 构建）
 ```
 
 ---
@@ -143,6 +143,56 @@ docker run --rm --network none --runtime=nvidia \
 
 ---
 
+## Robot-Use Agent（RUA）真实权重实测（未发布 · `rua` 分支）
+
+以下数据均基于真实开源权重、单流 `CudaGraph` 回放（`B=1` Transformer 主干解码）实测，**精度与平台均已显式标注**（`thor57` = Jetson Thor `sm_110a` CUDA 13.2，`273 GB/s`；`AIDev5090-gu` = RTX 5090 `sm_120` CUDA 12.8，`1,792 GB/s`；`RTXPro3-168` = RTX PRO 6000 Blackwell 96 GB `sm_120` CUDA 12.8，`1,792 GB/s`）。详细原理见 [CHANGELOG.md](CHANGELOG.md)。
+
+### 1. 稠密 4B / 9B：Jetson Thor vs. RTX 5090
+
+| 模型 | 精度模式 | Jetson Thor（`thor57`, `sm_110a`） | RTX 5090（`AIDev5090-gu`, `sm_120`） | 5090 加速比 | SNR / Cosine（对比 `BF16`） |
+|---|---|---|---|---:|---|
+| **`Fast-RUA-4B-SFT`** (`32L H=2560`) | `BF16` | `29.28 ms` (`34.2 tok/s`) | `5.46 ms` / `p99 5.47 ms` (`183.1 tok/s`) | **5.36×** | Reference |
+| | `NVFP4-MLP/BF16-Attn` | **`24.13 ms`** (`41.4 tok/s`) | **`4.41 ms`** (`226.9 tok/s`, 64-tok prefill `4.88 ms`) | **5.47×** | Thor `36.40 dB` / 5090 `36.04 dB` (`Cos 0.999876`) **PASS** |
+| | `MXFP8-Mix` | `23.38 ms` (`42.8 tok/s`) | `5.71 ms` (`175.1 tok/s`) | 4.09× | `23.35 dB`（未过） |
+| | `NVFP4-Mix` | `15.36 ms` (`65.1 tok/s`) | `4.18 ms` (`239.5 tok/s`) | 3.70× | `12.50 dB`（未过） |
+| **`Fast-RUA-9B-SFT`** (`32L H=4096`) | `BF16` | `55.55 ms` (`18.0 tok/s`) | `9.54 ms` / `p99 9.55 ms` (`104.9 tok/s`) | **5.82×** | Reference |
+| | `NVFP4-MLP/BF16-Attn` | **`33.27 ms`** (`30.1 tok/s`) | **`7.33 ms`** / `p99 7.35 ms` (`136.4 tok/s`, 64-tok prefill `7.88 ms`) | **4.54×** | Thor `35.41 dB` (`Cos 0.999856`) **PASS** |
+| | `MXFP8-Mix` | `34.45 ms` (`29.0 tok/s`) | `9.35 ms` (`107.0 tok/s`) | 3.68× | `23.90 dB`（未过） |
+| | `NVFP4-Mix` | `28.99 ms` (`34.5 tok/s`) | `6.60 ms` (`151.6 tok/s`) | 4.40× | `14.09 dB`（未过） |
+
+### 2. 稠密 27B 与原生 **DFlash**（`z-lab/Qwen3.5-27B-DFlash`, `block=16`）：PRO 6000 vs. Thor
+
+| 配置（`Fast-RUA-27B-RL`, `64L H=5120`） | 精度模式 | Jetson Thor（`thor57`） | RTX PRO 6000 96 GB（`RTXPro3-168`） | SNR / Cosine（对比 `BF16`） |
+|---|---|---|---|---|
+| 1-tok AR | `BF16` | OOM (L57/64) | `32.80 ms` / `p99 32.82 ms` (`30.5 tok/s`, 64-tok prefill `39.73 ms`) | Reference |
+| 1-tok AR | `MXFP8-MLP/BF16-Attn` | — | `27.23 ms` (`36.7 tok/s`) | `40.82 dB` (`Cos 0.999959`) **PASS** |
+| 1-tok AR（PRO 6000 走 W4A16 GEMV） | **`NVFP4-MLP/BF16-Attn`** | — | **`20.56 ms`** (`48.6 tok/s`) | **`35.93 dB`** (`Cos 0.999872`) **PASS** |
+| 1-tok AR（PRO 6000 W4A16 / Thor cuBLASLt） | `NVFP4-Mix` | `68.41 ms` (`14.6 tok/s`) | `15.26 ms` (`65.5 tok/s`) | PRO 6000 `19.10 dB`（未过） |
+| DFlash 6L 草稿（`4.26 GB`, 16-tok） | `BF16` / `MXFP8-MLP/BF16-Attn` | — | `3.11 ms` / `2.39 ms`（`NVFP4` 为 `2.34 dB` 已拦截） | `BF16` 参考 / `MXFP8` `28.23 dB` (`Cos 0.999248`) |
+| **27B + DFlash**（按 τ=6–8 折算） | `BF16` + `BF16` | — | 周期 `37.46 ms` → **`160–214 tok/s`**（32-tok `~150–200 ms`） | 与 `BF16` 无损 |
+| **27B + DFlash**（按 τ=6–8 折算） | `NVFP4-MLP/BF16-Attn` + `MXFP8`/`BF16` | — | Verify-16 `21.39 ms`（vs 1-tok `21.62 ms`），周期 `23.8–24.5 ms` → **`245–336 tok/s`**（32-tok `~95–131 ms`） | 目标模型 `33.01 dB`（`cuBLASLt`）**PASS** |
+
+*说明*：DFlash 吞吐为**实测单轮周期 × 假设平均每轮接收 token 数（τ = 6–8）**的折算值，不是在 Fast-RUA 轨迹上实测的接受率。
+
+### 3. 稀疏 MoE `Fast-RUA-Qwen4-35B-A3B-SFT`（`40L E=256×512 Top-8`, Grouped Mega-MLP）
+
+| 精度模式 | Jetson Thor（`thor57`, `273 GB/s`） | RTX PRO 6000 96 GB（`RTXPro3-168`, `1,792 GB/s`） | 较融合前提升 | SNR / Cosine（对比 `BF16`） |
+|---|---|---|---|---|
+| `BF16`（无损） | `27.08 ms` (`36.9 tok/s`) | **`4.02 ms`** (`248.9 tok/s`) | Thor `1.07×` / PRO 6000 `1.33×` | Reference |
+| **`MXFP8-MLP/BF16-Attn`** | **`22.20 ms`** (`45.0 tok/s`) | **`4.12 ms`** / `p99 4.13 ms` (`242.8 tok/s`, 64-tok prefill `4.65 ms`) | Thor `1.16×` / PRO 6000 **`2.74×`** | Thor `32.88 dB` / PRO 6000 `33.11 dB` (`Cos 0.999755`) **PASS** |
+| `NVFP4-MLP/BF16-Attn` | `19.51 ms` (`51.3 tok/s`) | `3.68 ms` (`271.4 tok/s`) | Thor `1.20×` / PRO 6000 `2.28×` | `22.42 dB`（未过） |
+| `NVFP4-Mix` | `10.80 ms` (`92.6 tok/s`) | `3.52 ms` / `p99 3.54 ms` (`284.0 tok/s`) | Thor `1.39×` / PRO 6000 `2.32×` | `14.73–15.03 dB`（未过） |
+
+### RUA 优化栈总览
+
+- **算子级（`ert-kernels` / `ert-tensor`）**：`Gate+Up` 融合 + `swiglu_packed`、`Add+RMSNorm` 融合（FP32 累加）、GPU 端 `bf16_to_nvfp4_vec16` / `bf16_to_mxfp8_vec32` 量化、Blackwell `cublasLt` `NVFP4`/`MXFP8` GEMM、纯寄存器 `nvfp4_w4a16_gemv_bf16_kernel`（`M=1`）、Grouped Mega-MLP MoE 融合（1 共享 + Top-8 路由 → 单次 GEMM 对，launch 减少 9×）、`qkv/z` 与 `q/k/v` 共用已量化输入。
+- **缓存与访存级**：128-bit `uint4` `__ldg` 权重读取、按行连续 `scales_linear_ue4m3`（128 B/warp，消除 512 B swizzle 跨步）、纯寄存器无分支 E2M1/UE4M3 解码、流式 `SafetensorsArchive`（Qwen4-MoE 仅读取激活专家，加载约 3 s）、`StateVersionedMemory` 版本化 3D 锚点、`cublasLt` 算法缓存。
+- **推理路径级**：单流 `CudaGraph` 回放（`p50–p99` 差 `0.01–0.03 ms`）、帕累托混合精度（Attention/路由/首尾 2 层保 `BF16`，MLP/专家走 `NVFP4`/`MXFP8`）、按 SM 数分派（`sm_count() >= 64` 且 `M=1` 走 W4A16 GEMV；Thor 20 SM 与 `M >= 2` 走 `cuBLASLt` FP4 Tensor Core）、原生 DFlash 投机解码（带浅层草稿精度保护）、`GuardedSubgoalExecutor`（300 ms 看门狗与 50 Hz VLA 接管）。
+
+**局限说明**：Fast-RUA 测速仅覆盖 **Transformer 主干 + `CudaGraph`**，未包含 tokenizer、`lm_head` 与多步 KV-Cache 文本生成闭环。Thor（20 SM）上 W4A16 GEMV 慢于 `cuBLASLt` FP4（27B `NVFP4-Mix` 为 `181.8 ms` vs `68.4 ms`），因此自动关闭。DFlash 对细粒度 MoE 收益有限（`35B-A3B` 仅激活约 3B 参数，16-token 并行验证会放大专家并集）。
+
+---
+
 ## 文档与工程规范
 
 - **产品需求文档（PRD）**：[docs/PRD.md](docs/PRD.md)
@@ -163,10 +213,17 @@ docker run --rm --network none --runtime=nvidia \
   - **边界层保护 `MXFP8-Mixed`（`Motubrain 2.0 Nano`）**：首尾各 2 个 MoT Action Expert 块保 `BF16`（`76.26 ms`，`Cos 0.9992`，`SNR 28.01 dB`）。
 - **`v0.2.1`（已完成）**：
   - **对标 vLLM/SGLang 的多模型 `ModelRegistry` 与声明式配置体系（`ert-paradigms`）**：零依赖 `config.json` 自动解析与 10 大具身架构注册（支持外部插件 `register()`）、运行时 `--override key=val` 覆盖（`ConfigOverrides`）、按前缀逐层生效的 `QuantPolicy`（`BF16`/`FP8`/`MXFP8`/`NVFP4` + 首尾层保护 + 排除列表）、`WeightMap`（前缀重命名 + `packed_modules` 融合映射）以及 `embodiedrt models` / `embodiedrt resolve` 命令。
+- **`rua` 分支（未发布）**：新增第 5 范式 `RobotUseAgent`（`Fast-RUA`、`Native-RUA-9B`、`OpenRUA-Hybrid`）、`StateVersionedMemory`、`GuardedSubgoalExecutor`、`ert-cli rua` / `rua-sim`、`Fast-RUA` 4B/9B/27B 与 `Qwen3.5`/`Qwen4` 35B-A3B MoE（Grouped Mega-MLP）真权重 CUDA 引擎、原生 DFlash 投机解码、按 SM 分派的 W4A16 `NVFP4` GEMV，以及 Thor / RTX 5090 / RTX PRO 6000 实测数据，详见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
 ## 后续演进计划（Post-v0.2.0）
+
+- **RUA 专项（`rua` 分支后续）**
+  - 为 `FastRuaQwen35Cuda` / `FastRuaMoe35BCuda` 补齐真实 tokenizer、`lm_head` 与多步 KV-Cache 文本生成闭环。
+  - 在 W4A16 GEMV 中引入 Blackwell PTX `cvt.rn.f16x2.e2m1x2` + FP16x2 FMA，替代标量 E2M1 解包。
+  - 在 RTX PRO 6000 / RTX 5090 上与 `vLLM`、`SGLang` 做同机同权重横向对比。
+  - 在真实 Fast-RUA 轨迹上实测 DFlash 接受率 τ（替代当前 τ = 6–8 折算）。
 
 - **`v0.2.x` · 全模型 `NVFP4` 量化适配器与自动化 `MXFP8` 敏感度调优**
   - 将 `linear_nvfp4_vec16` 端到端接入 `GR00T N1.7-3B`（目标 `< 18 ms`）与 `Cosmos-Policy-2B`（目标 `< 35 ms`），并结合边界层 `BF16` 保护守住 `SNR ≥ 30 dB`。

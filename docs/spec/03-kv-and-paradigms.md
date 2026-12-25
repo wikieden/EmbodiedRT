@@ -26,6 +26,9 @@
   - `[sink_tokens .. sink_tokens + window_tokens]`: **Ring-Buffer Sliding Window** advancing `write_cursor % window_tokens` to overwrite the oldest frame's KV.
 - **Position Remapping**: Paired with relative `RoPE` window remapping so long-horizon video world models run in strictly $O(1)$ memory and latency.
 
+### 1.5 `StateVersionedMemory` (RUA Episodic 3D Anchor Cache, `rua` branch)
+- Assigns monotonically increasing `state_version` tags to 3D scene anchors derived from two-view RGB triangulation. Unchanged geometry is reused across agent turns; grasp slips or contact stalls call `mark_dirty()` for targeted invalidation and stale pruning instead of inflating KV context.
+
 ---
 
 ## 2. Three-Stage Heterogeneous Policy Trait (`ert-paradigms`)
@@ -108,3 +111,8 @@ Targets the latest Hugging Face open-weights releases: **`SmolVLA`** (`lerobot/s
 ### 3.4 Paradigm 4 (Phase 1–3): Edge Small Policy (`SmolVLA`, `ACT`, `VLA-JEPA`)
 - Minimal single-graph execution targeting `p99 ≤ 10 ms` on Jetson Thor;
 - Doubles as the `ert-realtime` watchdog's **`LocalFallback` safety policy**, kept resident in the arena (`< 256 MB`) for zero-latency failover when the primary VLA/WAM exceeds `300 ms`.
+
+### 3.5 Paradigm 5 (`rua` branch): Robot-Use Agent (`Fast-RUA`, `Native-RUA-9B`, `OpenRUA-Hybrid`)
+- **2D→3D Grounding & Guarded Execution**: Pure-Rust pinhole projection, two-view triangulation (`triangulate_two_view`, reprojection gate `<= 2.0 px`), and support-plane projection (`ert-paradigms/src/adapters/rua.rs`), paired with `StateVersionedMemory` and `ert-realtime::GuardedSubgoalExecutor` (contact stall / slip / empty-grasp detection, `300 ms` watchdog → `SafeDampedStop`, optional 50 Hz VLA handoff).
+- **Dense & Grouped Mega-MLP MoE Backbones (`fast_rua_cuda.rs`)**: `FastRuaQwen35Cuda` (4B/9B/27B) and `FastRuaMoe35BCuda` (auto-detecting `qwen3_5` packed 3D and `qwen4_moe` unpacked per-expert tensors, streaming only active experts). **Grouped Mega-MLP** fuses 1 shared + Top-8 routed experts into ONE `[2 * 4608, 2048]` `GateUp` and ONE `[2048, 4608]` `Down` projection (`9×` fewer launches, zero SNR regression).
+- **Native DFlash Block-Diffusion Speculation (`dflash.rs`, `DFlashDrafterCuda`)**: `block_size = 16`, concatenates 8 target hidden layers (`target_layer_ids = [1, 10, 18, 27, 35, 44, 52, 61]`) via `fc: [5120, 40960]`. `verify_dflash_block` performs lossless greedy prefix verification (`1..=16` tokens committed per cycle). A **drafter precision guard** locks the 6-layer drafter to `BF16` or `MXFP8-MLP/BF16-Attn` because 4-bit `NVFP4` collapses it to `2.34 dB`. DFlash is intended for dense 27B, not fine-grained `35B-A3B` MoE (~3B active, expert union expands under 16-token verification).

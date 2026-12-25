@@ -30,6 +30,9 @@ Deploying embodied AI models (VLA / WAM / multimodal robotics) from research to 
 | **P1 (Day-1)** | **NVIDIA GR00T 2** (Upcoming) | Next-Gen WAM / Bimanual VLA | Unified world-action model for hyper-dexterous bimanual manipulation & sim-to-real transfer | Day-1 plugin readiness (`p99 ≤ 28 ms` control loop) | Phase 2–3 |
 | **P2** | **DreamZero** (`GEAR-Dreams/DreamZero-DROID` / `-AgiBot`, 14B) | Video Diffusion WAM | 14B Wan-DiT jointly predicting future video latents + actions (DiT cache + Causal VAE bypass) | `≥ 7–15 Hz` real-time closed loop | Phase 3 |
 | **P2** | **X-VLA** / **WALL-OSS** / **OpenVLA-OFT** / **GigaBrain-0.7** (`open-gigaai/GigaBrain-0.7-3.5B-Base`) | Cross-Embodiment / AR / World-RL VLA | Soft-prompted / Qwen / Llama VLM + Flow / OFT / EAGLE-3 heads + RTC | `p99 ≤ 55 ms` → `≤ 28 ms` | Phase 3 |
+| **P1 (`rua` branch)** | **Fast-RUA** (`4B` / `9B` / `27B` / `Qwen4-35B-A3B` MoE) | Robot-Use Agent (RUA, 5th paradigm) | Qwen3.5 dense / Qwen4-MoE (256 experts, Top-8) + 2D→3D grounding + `GuardedSubgoalExecutor` | Thor `30–45 tok/s`; PRO 6000 `243–249 tok/s` (35B MoE) | Unreleased (`rua`) |
+| **P1 (`rua` branch)** | **Native-RUA-9B** / **OpenRUA-Hybrid** | Robot-Use Agent (RUA) | Two-view 3D anchor VLM / hybrid VLM + 50 Hz VLA handoff | Sub-second turn + 50 Hz P0 guard | Unreleased (`rua`) |
+| **P1 (`rua` branch)** | **`z-lab/Qwen3.5-27B-DFlash`** | Speculative Drafter (paired w/ 27B) | 6-layer block-diffusion (`block=16`, 8 target-layer taps, `fc: [5120, 40960]`) | `2.39 ms` (`MXFP8-MLP`) / `3.11 ms` (`BF16`) on PRO 6000 | Unreleased (`rua`) |
 
 ---
 

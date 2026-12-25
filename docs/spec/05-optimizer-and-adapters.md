@@ -23,6 +23,7 @@ Every pass is deterministic, inspectable (`embodiedrt plan --dump-ir`), and comp
 - Locks mandatory protected ops (`RMSNorm`, `LayerNorm`, `AdaRMSNorm`, `Softmax`, `RoPE`, MoE routers, Flow ODE state $x_t$, final action projection) to **FP32 accumulation / BF16 inputs**.
 - Lowers eligible dense GEMMs to hardware-optimal precision:
   - Jetson Thor / Blackwell (`--features cutile`): **FP8 / NVFP4** via `cutile-rs` or `CudaBlasLT`;
+  - **Pareto Mixed-Precision Rule (`rua` branch)**: Keep Attention (`q/k/v/o_proj`, `in_proj_qkv/z/out_proj`), MoE routers (`mlp.gate`), and the **first/last 2 layers** in `BF16`; quantize heavy SwiGLU MLPs/experts (~70–75% of weights) to `NVFP4` (`VEC16_UE4M3`) or `MXFP8` (`VEC32_UE8M0`). Controlled via `FAST_RUA_PRECISION` (`bf16`, `mxfp8_mlp_bf16_attn`, `nvfp4_mlp_bf16_attn`, `mxfp8_mix`, `nvfp4_mlp_mxfp8_attn`, `nvfp4_mix`).
   - Standard CUDA (`--features cuda-nvrtc`): **BF16 / FP16** via `CudaBlasLT`;
   - Apple Silicon (`--features cubecl-wgpu`): **FP32 / F16** reference verification.
 
@@ -43,6 +44,8 @@ Routes each op to the highest-priority enabled backend without rewriting standar
 | Dense GEMM / Attention | `CudaBlasLT` (`cudarc`) / `cutile-rs` (Phase 2) / `ert-trt-sys` (optional) | `CubeCL` (`wgpu` → Metal) | Pure-Rust CPU |
 | Fused Preproc / Norm / RoPE / ODE | `cuda-nvrtc` (`cudarc`, shared `CudaStream`) | `CubeCL` (`wgpu` → Metal) | Pure-Rust CPU |
 | 2D Safety / Aux Models | `ert-trt-sys` → Jetson On-Chip DLA | CPU | CPU |
+
+**SM-Count Dispatch (`rua` branch)**: For 4-bit `NVFP4` `M=1` decode (`k % 64 == 0`), `FastRuaQwen35Cuda` checks `CudaRuntime::sm_count()`: `>= 64` (RTX 5090 `170 SMs`, RTX PRO 6000 `188 SMs`) selects `nvfp4_w4a16_gemv_bf16_kernel`; `< 64` (Jetson Thor `20 SMs`) and all `M >= 2` calls stay on `cuBLASLt` FP4 Tensor Cores. Override with `ERT_FORCE_W4A16=1|0`.
 
 ---
 

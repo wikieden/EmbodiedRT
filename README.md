@@ -24,8 +24,8 @@
    - Under `44,209` concurrent background GPU GEMMs on Jetson Thor, P0 `SmolVLA` sustains **`+1.6%` p99 jitter**, `0` dropped frames, and `0` runtime allocations.
 3. **Train–Infer & RL Parity as a First-Class Gate**
    - Single shared train–infer preprocessing kernel (`ert-kernels`) + built-in layer-wise `SNR ≥ 30 dB` / `Cosine ≥ 0.999` audit and **GRPO/PPO same-weight `KL < 1e-3` gate** (`ert-parity`, `ert-cli audit`, `ert-py`) — automatically blocking silent quantization or preprocessing drift before it ruins real-robot rollouts or RL post-training.
-4. **All Four Embodied Paradigms, One Pure-Rust Runtime**
-   - Native plugins for **Flow Action Experts** (`SmolVLA`, `GR00T N1.7`, `π0.5`), **Video World Action Models (WAMs)** (`Cosmos-Policy-2B`, `Motubrain 2.0 Nano`, `DreamZero`, `GR00T 2` Day-1 reserve), **Autoregressive VLAs** (`OpenVLA-OFT`, `π0-FAST`), and **Edge Small Policies** (`ACT`).
+4. **All Five Embodied Paradigms, One Pure-Rust Runtime**
+   - Native plugins for **Flow Action Experts** (`SmolVLA`, `GR00T N1.7`, `π0.5`), **Video World Action Models (WAMs)** (`Cosmos-Policy-2B`, `Motubrain 2.0 Nano`, `DreamZero`, `GR00T 2` Day-1 reserve), **Autoregressive VLAs** (`OpenVLA-OFT`, `π0-FAST`), **Edge Small Policies** (`ACT`), and **Robot-Use Agents (RUAs)** (`Fast-RUA` 4B/9B/27B/35B-A3B, `Native-RUA-9B`, `OpenRUA-Hybrid` — `rua` branch).
 5. **Pure-Rust Default, Pluggable Hardware Backends**
    - Default build requires **zero CMake, zero C++, zero LLVM, and zero Python** (runs offline on macOS Apple Silicon and Linux).
    - Pluggable acceleration via `CubeCL` (Mac Metal), `cudarc` + NVRTC + Blackwell `cublasLt` `FP8` / native group-32 **`MXFP8` (`VEC32_UE8M0`)**, and optional `--features tensorrt` (`ert-trt-sys` TensorRT 10 + Jetson DLA) plus GIL-free `ert-py`.
@@ -37,14 +37,17 @@ EmbodiedRT/
 ├── Cargo.toml                    # Single Rust Workspace (zero CMake!)
 ├── rfcs/0001-core-architecture.md
 └── crates/
-    ├── ert-tensor/               # Zero-malloc StaticMemoryPool & static tensor views
-    ├── ert-kernels/              # Unified train-infer preproc, FP32-acc RMSNorm (cutile-rs/CubeCL ready)
-    ├── ert-kv/                   # PagedBlockTable, RadixPrefixCache, FrozenKvWorkspace, RollingKvWindow
+    ├── ert-tensor/               # Zero-malloc StaticMemoryPool, CudaGraphPool, cublasLt BF16/FP8/MXFP8/NVFP4, sm_count()
+    ├── ert-kernels/              # Unified preproc, FP32-acc norms, GateUp/SwiGLU, Add+RMSNorm, on-device NVFP4/MXFP8 quant, W4A16 NVFP4 GEMV
+    ├── ert-kv/                   # PagedBlockTable, ZeroClonePrefixCache, FrozenKvWorkspace, RollingKvWindow, StateVersionedMemory (RUA)
     ├── ert-parity/               # Layer-wise SNR / Cosine & RL Train-Infer KL parity gate
-    ├── ert-realtime/             # 50 Hz AsyncRtcQueue, H >= d + R + M budget, 300 ms watchdog FSM
-    ├── ert-orchestrator/         # P0-P2 priority scheduler, CUDA MPS quotas, DLA / NPU offload planner
-    ├── ert-paradigms/            # AR VLA, Flow Action Expert, WAM, Edge Small Policy executors
-    └── ert-cli/                  # `embodiedrt` CLI (demo / audit / plan)
+    ├── ert-bus/                  # Zero-copy ShmCameraRing (DropOldest), Zenoh/NITROS descriptors & <1 MB/s cross-chip guard
+    ├── ert-trt-sys/              # Optional --features tensorrt (TensorRT 10 enqueueV3 + Jetson DLA)
+    ├── ert-realtime/             # 50 Hz MultiDofRtcQueue, 300 ms watchdog FSM, GuardedSubgoalExecutor (RUA) & TelemetryRing
+    ├── ert-orchestrator/         # P0-P2 priority scheduler, CUDA MPS quotas, DLA / NPU offload & RUA hybrid placement
+    ├── ert-paradigms/            # 5 paradigm executors, ModelRegistry, Fast-RUA CUDA (4B/9B/27B/35B-A3B MoE) & DFlash drafter/verifier
+    ├── ert-cli/                  # `embodiedrt` CLI (demo / audit / plan / models / resolve / rua / rua-sim)
+    └── ert-py/                   # GIL-free PyO3 Python binding (incl. RuaRuntime; outside default pure-Rust build)
 ```
 
 ## Documentation & Specs
@@ -132,6 +135,54 @@ Measured on **NVIDIA Jetson Thor** (`aarch64`, CUDA `13.2`, 120W) with **real op
 > - **Co-located 50 Hz Soak**: P0 `SmolVLA` running alongside `44,209` concurrent P2 GPU GEMMs sustains **`+1.6%` p99 jitter** (`14.34 → 14.57 ms`), `0` dropped frames, `0` runtime allocations; `ACT` edge fallback runs in **`0.41 ms` (`2440 Hz`)**.
 > - Full CPU/GPU/Unified-RAM/power telemetry, GRPO/PPO RL gate results, bottleneck analysis, and reproduction scripts are in [benchmarks/README.md](benchmarks/README.md).
 
+## Robot-Use Agent (RUA) Real-Weight Benchmarks (Unreleased · `rua` branch)
+
+All RUA numbers below are measured on real open-source checkpoints with single-stream `CudaGraph` replay (`B=1` transformer backbone decode). **Precision labels and platforms are stated explicitly** (`thor57` = Jetson Thor `sm_110a` CUDA 13.2, `273 GB/s`; `AIDev5090-gu` = RTX 5090 `sm_120` CUDA 12.8, `1,792 GB/s`; `RTXPro3-168` = RTX PRO 6000 Blackwell 96 GB `sm_120` CUDA 12.8, `1,792 GB/s`). Full details are in [CHANGELOG.md](CHANGELOG.md).
+
+### 1. Dense 4B & 9B: Jetson Thor vs. RTX 5090
+
+| Model | Precision Mode | Jetson Thor (`thor57`, `sm_110a`) | RTX 5090 (`AIDev5090-gu`, `sm_120`) | 5090 Speedup | SNR / Cosine vs. `BF16` |
+|---|---|---|---|---:|---|
+| **`Fast-RUA-4B-SFT`** (`32L H=2560`) | `BF16` | `29.28 ms` (`34.2 tok/s`) | `5.46 ms` / `p99 5.47 ms` (`183.1 tok/s`) | **5.36×** | Reference |
+| | `NVFP4-MLP/BF16-Attn` | **`24.13 ms`** (`41.4 tok/s`) | **`4.41 ms`** (`226.9 tok/s`, 64-tok prefill `4.88 ms`) | **5.47×** | Thor `36.40 dB` / 5090 `36.04 dB` (`Cos 0.999876`) **PASS** |
+| | `MXFP8-Mix` | `23.38 ms` (`42.8 tok/s`) | `5.71 ms` (`175.1 tok/s`) | 4.09× | `23.35 dB` (fail) |
+| | `NVFP4-Mix` | `15.36 ms` (`65.1 tok/s`) | `4.18 ms` (`239.5 tok/s`) | 3.70× | `12.50 dB` (fail) |
+| **`Fast-RUA-9B-SFT`** (`32L H=4096`) | `BF16` | `55.55 ms` (`18.0 tok/s`) | `9.54 ms` / `p99 9.55 ms` (`104.9 tok/s`) | **5.82×** | Reference |
+| | `NVFP4-MLP/BF16-Attn` | **`33.27 ms`** (`30.1 tok/s`) | **`7.33 ms`** / `p99 7.35 ms` (`136.4 tok/s`, 64-tok prefill `7.88 ms`) | **4.54×** | Thor `35.41 dB` (`Cos 0.999856`) **PASS** |
+| | `MXFP8-Mix` | `34.45 ms` (`29.0 tok/s`) | `9.35 ms` (`107.0 tok/s`) | 3.68× | `23.90 dB` (fail) |
+| | `NVFP4-Mix` | `28.99 ms` (`34.5 tok/s`) | `6.60 ms` (`151.6 tok/s`) | 4.40× | `14.09 dB` (fail) |
+
+### 2. Dense 27B & Native **DFlash** (`z-lab/Qwen3.5-27B-DFlash`, `block=16`): PRO 6000 vs. Thor
+
+| Configuration (`Fast-RUA-27B-RL`, `64L H=5120`) | Precision Mode | Jetson Thor (`thor57`) | RTX PRO 6000 96 GB (`RTXPro3-168`) | SNR / Cosine vs. `BF16` |
+|---|---|---|---|---|
+| 1-tok AR | `BF16` | OOM (L57/64) | `32.80 ms` / `p99 32.82 ms` (`30.5 tok/s`, 64-tok prefill `39.73 ms`) | Reference |
+| 1-tok AR | `MXFP8-MLP/BF16-Attn` | — | `27.23 ms` (`36.7 tok/s`) | `40.82 dB` (`Cos 0.999959`) **PASS** |
+| 1-tok AR (W4A16 GEMV on PRO 6000) | **`NVFP4-MLP/BF16-Attn`** | — | **`20.56 ms`** (`48.6 tok/s`) | **`35.93 dB`** (`Cos 0.999872`) **PASS** |
+| 1-tok AR (W4A16 GEMV on PRO 6000; cuBLASLt on Thor) | `NVFP4-Mix` | `68.41 ms` (`14.6 tok/s`) | `15.26 ms` (`65.5 tok/s`) | PRO 6000 `19.10 dB` (fail) |
+| DFlash 6L Drafter (`4.26 GB`, 16-tok) | `BF16` / `MXFP8-MLP/BF16-Attn` | — | `3.11 ms` / `2.39 ms` (`NVFP4` rejected at `2.34 dB`) | `BF16` Ref / `MXFP8` `28.23 dB` (`Cos 0.999248`) |
+| **27B + DFlash** (projected @ τ=6–8 tok/cycle) | `BF16` + `BF16` | — | Cycle `37.46 ms` → **`160–214 tok/s`** (32-tok `~150–200 ms`) | Lossless vs. `BF16` |
+| **27B + DFlash** (projected @ τ=6–8 tok/cycle) | `NVFP4-MLP/BF16-Attn` + `MXFP8`/`BF16` | — | Verify-16 `21.39 ms` (vs 1-tok `21.62 ms`), cycle `23.8–24.5 ms` → **`245–336 tok/s`** (32-tok `~95–131 ms`) | Target `33.01 dB` (`cuBLASLt`) **PASS** |
+
+*Note:* DFlash throughput numbers are projected from **measured cycle time × assumed mean emitted tokens per cycle (τ = 6–8)**, not from an end-to-end measured acceptance rate on Fast-RUA traces.
+
+### 3. Sparse MoE `Fast-RUA-Qwen4-35B-A3B-SFT` (`40L E=256×512 Top-8`, Grouped Mega-MLP)
+
+| Precision Mode | Jetson Thor (`thor57`, `273 GB/s`) | RTX PRO 6000 96 GB (`RTXPro3-168`, `1,792 GB/s`) | Gain vs. Pre-Fusion | SNR / Cosine vs. `BF16` |
+|---|---|---|---|---|
+| `BF16` (lossless) | `27.08 ms` (`36.9 tok/s`) | **`4.02 ms`** (`248.9 tok/s`) | Thor `1.07×` / PRO 6000 `1.33×` | Reference |
+| **`MXFP8-MLP/BF16-Attn`** | **`22.20 ms`** (`45.0 tok/s`) | **`4.12 ms`** / `p99 4.13 ms` (`242.8 tok/s`, 64-tok prefill `4.65 ms`) | Thor `1.16×` / PRO 6000 **`2.74×`** | Thor `32.88 dB` / PRO 6000 `33.11 dB` (`Cos 0.999755`) **PASS** |
+| `NVFP4-MLP/BF16-Attn` | `19.51 ms` (`51.3 tok/s`) | `3.68 ms` (`271.4 tok/s`) | Thor `1.20×` / PRO 6000 `2.28×` | `22.42 dB` (fail) |
+| `NVFP4-Mix` | `10.80 ms` (`92.6 tok/s`) | `3.52 ms` / `p99 3.54 ms` (`284.0 tok/s`) | Thor `1.39×` / PRO 6000 `2.32×` | `14.73–15.03 dB` (fail) |
+
+### RUA Optimization Stack
+
+- **Operators (`ert-kernels`, `ert-tensor`)**: Fused `Gate+Up` + `swiglu_packed`, fused `Add+RMSNorm` (FP32 acc), on-device `bf16_to_nvfp4_vec16` / `bf16_to_mxfp8_vec32` quantizers, Blackwell `cublasLt` `NVFP4`/`MXFP8` GEMM, pure-register `nvfp4_w4a16_gemv_bf16_kernel` (`M=1`), Grouped Mega-MLP MoE fusion (1 shared + Top-8 routed → 1 GEMM pair, 9× fewer launches), and shared-input activation quant reuse across `qkv/z` and `q/k/v`.
+- **Cache & Memory Access**: 128-bit `uint4` `__ldg` weight loads, contiguous row-major `scales_linear_ue4m3` (128 B/warp vs 512 B swizzle stride), branchless register E2M1/UE4M3 decode (no `__constant__` LUT serialization), streaming `SafetensorsArchive` (unpacked Qwen4-MoE streams only active experts, ~3 s load), `StateVersionedMemory` versioned 3D anchors, and `cublasLt` algo caching.
+- **Inference Path**: Single-stream `CudaGraph` replay (`p50–p99` spread `0.01–0.03 ms`), Pareto mixed precision (Attention + MoE router + first/last 2 layers in `BF16`, MLP/experts in `NVFP4`/`MXFP8`), SM-count dispatch (`sm_count() >= 64` → W4A16 GEMV at `M=1`; Thor 20 SMs and `M >= 2` → `cuBLASLt` FP4 Tensor Cores), native DFlash block-diffusion speculation with shallow-drafter precision guard, and `GuardedSubgoalExecutor` with 300 ms watchdog / 50 Hz VLA handoff.
+
+**Caveats**: Fast-RUA timings measure the **transformer backbone + `CudaGraph` only** and exclude the tokenizer, `lm_head`, and multi-step KV-cache text-generation loop. On Jetson Thor (20 SMs), W4A16 GEMV is slower than `cuBLASLt` FP4 (`181.8 ms` vs `68.4 ms` on 27B `NVFP4-Mix`), so it is automatically disabled there. DFlash gives limited gain on fine-grained MoE (`35B-A3B` has only ~3B active parameters, and 16-token parallel verification widens the active expert union).
+
 ## Status (`v0.2.1` — Phase 0 → Phase 3 + Streaming RAM, Blackwell `NVFP4` & Multi-Model `ModelRegistry`)
 
 - **Phase 0–3 (`v0.1.0`, Done)**: Pure-Rust zero-dependency workspace, `CubeCL` Metal + `cudarc` NVRTC CUDA backends, `CudaGraphPool`, native Blackwell `FP8` & group-32 `MXFP8`, optional `ert-trt-sys` (TensorRT 10 + DLA), `ert-bus` zero-copy SHM ring, GRPO/PPO RL KL gate, real-weight `SmolVLA`, `GR00T N1.7-3B`, `π0.5`, `Cosmos-Policy-2B`, `Motubrain 2.0 Nano`, AR VLA (`OpenVLA-OFT`, `π0-FAST`), `ACT` fallback (`0.41 ms`), `DreamZero`, and co-located 50 Hz Thor soak (`+1.6%` p99 jitter).
@@ -141,8 +192,15 @@ Measured on **NVIDIA Jetson Thor** (`aarch64`, CUDA `13.2`, 120W) with **real op
   - **Boundary-Protected `MXFP8-Mixed` (`Motubrain 2.0 Nano`)**: Protects first/last 2 MoT Action Expert blocks in `BF16` (`76.26 ms`, `Cos 0.9992`, `SNR 28.01 dB`).
 - **`v0.2.1` (Done)**:
   - **vLLM/SGLang-Style `ModelRegistry` & Declarative Config (`ert-paradigms`)**: Zero-dependency `config.json` auto-discovery across all 10 built-in embodied architectures (+ out-of-tree `register()`), runtime `--override key=val` (`ConfigOverrides`), prefix-aware `QuantPolicy` (`BF16`/`FP8`/`MXFP8`/`NVFP4` + boundary protection + ignore patterns), `WeightMap` (`prefix_renames` + `packed_modules`), and `embodiedrt models` / `embodiedrt resolve` CLI commands.
+- **`rua` branch (Unreleased)**: Adds the 5th paradigm (`RobotUseAgent`: `Fast-RUA`, `Native-RUA-9B`, `OpenRUA-Hybrid`), `StateVersionedMemory`, `GuardedSubgoalExecutor`, `ert-cli rua` / `rua-sim`, real-weight CUDA engines for `Fast-RUA` 4B/9B/27B and `Qwen3.5`/`Qwen4` 35B-A3B MoE (Grouped Mega-MLP), native DFlash block-diffusion speculative decoding, SM-aware W4A16 `NVFP4` GEMV, and verified Thor / RTX 5090 / RTX PRO 6000 benchmarks. Details in [CHANGELOG.md](CHANGELOG.md).
 
 ## Future Roadmap (Post-v0.2.0)
+
+- **RUA Track (`rua` branch, next)**
+  - Wire a real tokenizer, `lm_head`, and multi-step KV-cache generation loop into `FastRuaQwen35Cuda` / `FastRuaMoe35BCuda` for end-to-end tool-call output.
+  - Replace scalar E2M1 unpacking in W4A16 GEMV with Blackwell PTX `cvt.rn.f16x2.e2m1x2` + packed FP16 FMA.
+  - Run same-machine, same-checkpoint comparisons against `vLLM` and `SGLang` on RTX PRO 6000 / RTX 5090.
+  - Measure real DFlash acceptance rate τ on Fast-RUA traces (replacing the assumed τ = 6–8 projection).
 
 - **`v0.2.x` · Full-Model `NVFP4` Quantized Adapters & Automated `MXFP8` Sensitivity Tuner**
   - Wire `linear_nvfp4_vec16` end-to-end into `GR00T N1.7-3B` (target `< 18 ms`) and `Cosmos-Policy-2B` (target `< 35 ms`) with `SNR ≥ 30 dB` boundary-layer protection.

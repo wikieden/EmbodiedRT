@@ -50,6 +50,18 @@ Every core kernel in `ert-kernels` exposes two layers:
 | `sdpa_prefix_causal` | VLM + Frozen-KV Action Expert | Bidirectional image prefix + causal text/action mask over `FrozenKvWorkspace` |
 | `silu_mul_fused` / `gelu_tanh` | SwiGLU (Gemma/SmolLM) / SigLIP MLP | Single-pass fused epilogue avoiding intermediate global writes |
 
+### 2.5 RUA / Blackwell Quantized Kernels (`rua` branch)
+| Kernel | Contract & Layout | Purpose |
+|---|---|---|
+| `nvfp4_w4a16_gemv_bf16_kernel` | `M == 1`, `k % 64 == 0`; 128-bit `uint4` `__ldg` weight loads; contiguous **row-major `scales_linear_ue4m3`** (128 B/warp, avoiding 512 B swizzle-stride amplification); branchless register E2M1/UE4M3 decode (no `__constant__` LUT); FP32 accumulation against `BF16` activations | High-SM (`sm_count() >= 64`) single-token decode: zero activation quant launch, faster and `+2.9 dB` higher SNR than `cuBLASLt` W4A4 |
+| `bf16_to_nvfp4_vec16_kernel` | Half-warp per 16-element K-block; emits packed E2M1 + 128×4 swizzled `UE4M3` scales | On-device activation quant for `cuBLASLt` NVFP4 (`CudaGraph`-safe, zero host sync) |
+| Fused `Gate+Up` + `swiglu_packed_bf16_fp32acc` | Single `[2 * I, H]` projection followed by packed SwiGLU in FP32 acc | Eliminates 1 GEMM + 1 intermediate buffer round-trip per layer |
+| `add_rmsnorm_f32_to_bf16` | Residual `h += delta` (FP32) fused with `RMSNorm` → `BF16` | Eliminates 1 kernel launch + 1 `h` round-trip per layer |
+
+**Parity Audit Findings (`rua` branch)**:
+- **IEEE FP8 E4M3 `e4 == 15` clamping bug**: Custom encoder previously clamped `[256, 448]` to `448`, dropping `MXFP8` SNR to ~`6.4 dB`. Fixed by reusing `f32_to_fp8_e4m3`, restoring **`+18 dB`**.
+- **Shallow DFlash drafter rejection**: The 6-layer `z-lab/Qwen3.5-27B-DFlash` drafter collapsed to **`SNR = 2.34 dB` (`Cos 0.7085`)** in 4-bit `NVFP4`, so it is automatically guarded to `BF16` or `MXFP8-MLP/BF16-Attn` (`28.23 dB`, `Cos 0.999248`).
+
 ---
 
 ## 3. Precision Protection Whitelist & `ert-parity` Gate Contract

@@ -81,6 +81,22 @@
 
 ---
 
+## RUA Track (`rua` branch, Unreleased — not merged to `main`)
+
+**Goal**: Add the 5th paradigm (`RobotUseAgent`) with real-weight CUDA engines for `Fast-RUA` 4B/9B/27B/35B-A3B, verified across Jetson Thor (`thor57`), RTX 5090 (`AIDev5090-gu`), and RTX PRO 6000 Blackwell 96 GB (`RTXPro3-168`). Detailed evidence is in [CHANGELOG.md](../CHANGELOG.md).
+
+- [x] **5th Paradigm & Closed-Loop Runtime**: `StateVersionedMemory` (`ert-kv`), `GuardedSubgoalExecutor` (`ert-realtime`), pure-Rust 2D→3D grounding & `Fast-RUA`/`Native-RUA-9B`/`OpenRUA-Hybrid` adapters (`ert-paradigms`), `default_thor_fast_rua_hybrid_plan()` (`ert-orchestrator`), `ert-py` `RuaRuntime`, and `ert-cli rua` / `rua-sim` (`20/20` episodes, `10/10` fault recoveries).
+- [x] **Pareto Mixed-Precision & Real-Weight Engines**: `FastRuaQwen35Cuda` (4B/9B/27B) & `FastRuaMoe35BCuda` (`Qwen3.5`/`Qwen4` 35B-A3B) with `NVFP4-MLP/BF16-Attn` and `MXFP8-MLP/BF16-Attn` passing `SNR ≥ 30 dB`; caught & fixed FP8 E4M3 `e4 == 15` clamping bug (`+18 dB`).
+- [x] **Grouped Mega-MLP MoE Fusion**: Fused 1 shared + Top-8 routed experts into 1 GEMM pair (`9×` fewer launches); `Fast-RUA-Qwen4-35B-A3B` hits `4.02 ms` `BF16` / `4.12 ms` `MXFP8-MLP/BF16-Attn` (`2.74×` faster) on PRO 6000 and `22.20 ms` / `10.80 ms` (`NVFP4-Mix`) on Thor.
+- [x] **Native DFlash Block-Diffusion Speculation (`z-lab/Qwen3.5-27B-DFlash`)**: Lossless greedy verifier (`dflash.rs`) + `DFlashDrafterCuda` (`block=16`); PRO 6000 Verify-16 (`21.39 ms`) ≈ 1-tok (`21.62 ms`); drafter `NVFP4` rejected (`2.34 dB`) and guarded to `BF16`/`MXFP8`. Projected `245–336 tok/s` at assumed τ = 6–8.
+- [x] **SM-Aware W4A16 Fused `NVFP4` GEMV**: `nvfp4_w4a16_gemv_bf16_kernel` with contiguous row-major `scales_linear_ue4m3` and branchless register E2M1/UE4M3 decode; PRO 6000 27B `NVFP4-MLP/BF16-Attn` `20.56 ms` / `35.93 dB` (`+2.92 dB`), `NVFP4-Mix` `15.26 ms` (`+9.0%`). Automatically skipped on Thor (20 SMs).
+- [ ] **Real Tokenizer + `lm_head` + Multi-Step KV-Cache Loop**: Extend backbone-only Fast-RUA CUDA engines to full end-to-end tool-call text generation.
+- [ ] **Blackwell PTX `cvt.rn.f16x2.e2m1x2` W4A16 Decode**: Replace scalar E2M1 unpacking with packed FP16x2 instructions.
+- [ ] **Same-Machine `vLLM` / `SGLang` Comparison**: Benchmark `Fast-RUA` 4B/9B/27B/35B side-by-side on RTX PRO 6000 / RTX 5090.
+- [ ] **Measured DFlash Acceptance Rate τ**: Measure real τ on Fast-RUA JSON/tool-call traces (replacing τ = 6–8 projection).
+
+---
+
 ## Development Schedule (24-Week Execution Plan)
 
 Assumes active development on local macOS (`Apple M5 Max` for fast pure-Rust + Metal CI) with weekly/per-milestone verification and benchmarking on LAN Jetson Thor (`thor57`, CUDA 13.2).

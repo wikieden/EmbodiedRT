@@ -8,7 +8,7 @@ This directory defines the actionable engineering contracts for `EmbodiedRT` fro
 |---|---|---|
 | [01-memory-and-backend.md](01-memory-and-backend.md) | `ert-tensor` | Zero-allocation `StaticMemoryPool`, Thor 122 GiB unified-memory zero-copy camera ring, `CudaStream` / `CudaGraph` capture contract, Cargo feature matrix |
 | [02-kernels-and-parity.md](02-kernels-and-parity.md) | `ert-kernels`, `ert-parity` | Dual-layer zero-allocation kernel contract, exact math for preproc / Norm / RoPE / SDPA, FP32 precision protection table, `bf16_whitelist.json`, and RL KL gate |
-| [03-kv-and-paradigms.md](03-kv-and-paradigms.md) | `ert-kv`, `ert-paradigms` | Four KV memory layouts (Paged / Radix / Frozen / Rolling), three-stage policy trait, `SmolVLA` / `π0` MVP weight & execution spec, AR / WAM / Edge paradigms |
+| [03-kv-and-paradigms.md](03-kv-and-paradigms.md) | `ert-kv`, `ert-paradigms` | Five KV memory layouts (Paged / Radix / Frozen / Rolling / StateVersioned), three-stage policy trait, `SmolVLA` / `π0` MVP weight & execution spec, AR / WAM / Edge / RUA (`Fast-RUA`, DFlash, Grouped MoE) paradigms |
 | [04-realtime-orchestrator-bus.md](04-realtime-orchestrator-bus.md) | `ert-realtime`, `ert-orchestrator`, `ert-bus`, `ert-py` | `[H_max, D]` multi-DoF zero-allocation ring RTC queue, three-state watchdog damped stop, MPS / DLA / external-NPU scheduling, Zenoh / NITROS, PyO3 API, and dual-hardware verification |
 | [05-optimizer-and-adapters.md](05-optimizer-and-adapters.md) | `ert-paradigms`, `ert-cli` | Five startup-time optimizer passes (stage-split, precision auto-quant, static arena planner, `CudaGraph` & DiT-cache, backend dispatch), declarative `ModelAdapter` contract, and zero-alloc `TelemetryRing` |
 
