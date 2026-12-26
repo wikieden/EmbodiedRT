@@ -1,6 +1,6 @@
 # EmbodiedRT Engineering Specifications (v1.0)
 
-This directory defines the actionable engineering contracts for `EmbodiedRT` from Phase 1 MVP through Phase 3 v1.0. All Rust crates, GPU kernels, Python bindings, and acceptance benchmarks conform to these specifications.
+This directory defines the actionable engineering contracts for `EmbodiedRT` from Phase 1 MVP through Phase 3 v1.0. All Rust crates, GPU kernels, Python bindings, and acceptance benchmarks conform to these specifications. For next-generation EPDG / hybrid-state / grammar-aware speculative design, see [RFC-0002](../../rfcs/0002-next-gen-embodied-multimodal-rua-engine.md) and [2026 Landscape Research](../research/2026-embodied-multimodal-rua-landscape.md).
 
 ## Spec Index
 

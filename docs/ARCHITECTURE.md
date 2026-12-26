@@ -1,6 +1,6 @@
 # EmbodiedRT System Architecture & Technical Design (v1.1)
 
-> Requirements: [docs/PRD.md](PRD.md) · Engineering Specs: [docs/spec/README.md](spec/README.md) · Roadmap: [docs/ROADMAP.md](ROADMAP.md) · RFC: [rfcs/0001-core-architecture.md](../rfcs/0001-core-architecture.md)
+> Requirements: [docs/PRD.md](PRD.md) · Engineering Specs: [docs/spec/README.md](spec/README.md) · Roadmap: [docs/ROADMAP.md](ROADMAP.md) · RFCs: [RFC-0001](../rfcs/0001-core-architecture.md) / [RFC-0002](../rfcs/0002-next-gen-embodied-multimodal-rua-engine.md) · Research: [2026 Landscape](research/2026-embodied-multimodal-rua-landscape.md)
 > Verified Hardware Baselines (2026-12): Local `Apple M5 Max` (macOS `27.3` / `rustc 1.95.0`) + LAN `thor57` (`NVIDIA Jetson Thor` / `aarch64` / Driver `595.78` / CUDA `13.2.86` / `rustc 1.100.1` / 122 GiB unified memory).
 
 ---
