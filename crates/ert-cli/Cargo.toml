@@ -13,6 +13,7 @@ cuda-nvrtc = ["dep:half", "ert-tensor/cuda-nvrtc", "ert-kernels/cuda-nvrtc", "er
 [dependencies]
 ert-bus = { path = "../ert-bus" }
 ert-kernels = { path = "../ert-kernels" }
+ert-kv = { path = "../ert-kv" }
 ert-orchestrator = { path = "../ert-orchestrator" }
 ert-paradigms = { path = "../ert-paradigms" }
 ert-parity = { path = "../ert-parity" }

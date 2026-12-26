@@ -79,6 +79,16 @@ Every release entry explicitly records **Why** each optimization was introduced,
   - `NVFP4-MLP/MXFP8-Attn`: `19.30 ms` → **`18.52 ms` (`54.0 tok/s`)**
   - `NVFP4-Mix`: `16.63 ms / 16.34 dB` → **`15.26 ms` (`65.5 tok/s`, `+9.0%`) / `19.10 dB` (`+2.76 dB`)**
 
+### 6. RFC-0002 Pure-Rust Core Building Blocks (`HybridSeqState`, `EncoderCache`, `RuaGrammarFsm`, `TaylorSeer`)
+- **Why**: Hybrid linear-attention/GQA models (`Qwen3.5/Qwen4`) suffer state corruption on partial speculative rejection; RUA tool-call drafting wastes cycles on schema-invalid tokens; repeated RGB frames and multi-step WAM DiT denoising waste compute.
+- **Principle & Design Rationale**:
+  - **`RecurrentStatePool` & `HybridSeqState` (`ert-kv`)**: Pre-allocated ping-pong recurrent state slots (`active_slot` / `draft_slot`) with atomic `FastSwapCommit` (full block), `DiscardDraft` (zero accept), and `RecomputePrefix` (partial accept, keeping `active_slot` bit-identical).
+  - **`EncoderCache` (`ert-kv`)**: 128-bit content-fingerprinted (`MediaFingerprint`) zero-clone LRU cache for disaggregated EPDG ViT/Audio embeddings.
+  - **`RuaGrammarFsm` & `verify_dflash_block_with_grammar` (`ert-paradigms`)**: Zero-allocation `TagDispatch`-style `<think> → <tool_call>` JSON schema FSM coupled directly into DFlash verification.
+  - **`DiffusionFeatureForecaster` (`ert-paradigms/src/adapters/taylor_seer.rs`)**: Pre-allocated training-free `TeaCache` (L1 threshold reuse) and 1st/2nd-order `TaylorSeer` finite-difference forecasting for WAM/DiT loops.
+- **Verified Evidence (macOS pure Rust, offline)**:
+  - All workspace unit tests green including rollback integrity, LRU eviction, invalid-tool grammar rejection, and quadratic TaylorSeer checks; `ert-cli rfc2` passes `ert-parity` `SNR >= 30 dB` gate.
+
 ---
 
 ## [0.2.1] - 2026-12-22

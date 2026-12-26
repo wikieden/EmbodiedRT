@@ -2,10 +2,12 @@
 use std::path::Path;
 
 use ert_bus::{ShmCameraRing, validate_cross_chip_bandwidth};
+use ert_kv::{EncoderCache, HybridSeqState, MediaFingerprint, RecurrentStatePool};
 use ert_orchestrator::{default_thor_fast_rua_hybrid_plan, default_thor_groot2_isaac_plan};
 use ert_paradigms::{
-    CameraCalibration, ConfigOverrides, FlowActionExpertRunner, ModelRegistry, RuaProfile,
-    RuaSpatialWorkspace, SafetensorsArchive,
+    CameraCalibration, ConfigOverrides, DiffusionFeatureForecaster, FlowActionExpertRunner,
+    ForecastMode, ModelRegistry, RuaGrammarFsm, RuaProfile, RuaSpatialWorkspace,
+    SafetensorsArchive, verify_dflash_block_with_grammar,
 };
 use ert_parity::{
     RlGateThresholds, audit_layer_stack, check_layer_parity, evaluate_gaussian_action_policy_rl_gate,
@@ -323,12 +325,85 @@ fn main() {
             let episodes: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(10);
             run_rua_closed_loop_sim(episodes);
         }
+        "rfc2" => {
+            run_rfc2_subsystem_demo();
+        }
         "soak" => {
             let ticks: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(200);
             run_soak_validation(ticks);
         }
-        _ => println!("Usage: embodiedrt [demo | audit | plan | models | resolve <dir|arch> [--override k=v] | rua | rua-sim [episodes] | soak [ticks] | inspect <safetensors>]"),
+        _ => println!("Usage: embodiedrt [demo | audit | plan | models | resolve <dir|arch> [--override k=v] | rua | rua-sim [episodes] | rfc2 | soak [ticks] | inspect <safetensors>]"),
     }
+}
+
+fn run_rfc2_subsystem_demo() {
+    println!("=== EmbodiedRT RFC-0002 Core Subsystem Verification (Pure Rust) ===");
+
+    // 1. Disaggregated EPDG EncoderCache (zero-clone hit/miss)
+    let mut ec = EncoderCache::new(4, 8);
+    let fp = MediaFingerprint::from_bytes(1, 0, b"static_tabletop_rgb_frame", 224);
+    assert!(ec.get(fp).is_none());
+    ec.insert(fp, &[0.1, 0.2, 0.3, 0.4]);
+    let hit0 = ec.get(fp).expect("EncoderCache hit")[0];
+    println!("1. EncoderCache    : hits={} misses={} hit_rate={:.0}% | sample0={:.2}", ec.hits, ec.misses, ec.hit_rate() * 100.0, hit0);
+
+    // 2. HybridSeqState atomic snapshot & rollback (GDN/Mamba + Full GQA)
+    let mut pool = RecurrentStatePool::new(4, 4);
+    let mut seq = HybridSeqState::new(vec![0, 1], &mut pool, 1).expect("alloc hybrid slots");
+    pool.slot_slice_mut(seq.active_slot).copy_from_slice(&[1.0, 2.0, 3.0, 4.0]);
+    seq.begin_speculative_verify(&mut pool);
+    pool.slot_slice_mut(seq.draft_slot).copy_from_slice(&[9.0, 9.0, 9.0, 9.0]);
+    let rb = seq.commit_speculative(&mut pool, 6, 16);
+    assert_eq!(pool.slot_slice(seq.active_slot), &[1.0, 2.0, 3.0, 4.0]);
+    seq.begin_speculative_verify(&mut pool);
+    pool.slot_slice_mut(seq.draft_slot).copy_from_slice(&[5.0, 6.0, 7.0, 8.0]);
+    let ok = seq.commit_speculative(&mut pool, 16, 16);
+    println!("2. HybridSeqState  : partial={rb:?} (active intact) | full={ok:?} | committed={}", seq.committed_tokens);
+    seq.release(&mut pool);
+
+    // 3. Grammar-aware DFlash verification
+    let vocab = ["<think>", "ok", "<tool_call>", "{", "\"name\":", "\"grasp\",", "\"arguments\":", "{", "\"x\":1", "}", "}", "</tool_call>"];
+    let draft = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    let target = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    let mut fsm = RuaGrammarFsm::default_rua_tools();
+    let gr = verify_dflash_block_with_grammar(&draft, &target, &vocab, &mut fsm).expect("grammar verify");
+    println!(
+        "3. Grammar DFlash  : accepted={}/{} | grammar_rejections={} | state={:?}",
+        gr.base.accepted_draft_tokens,
+        draft.len(),
+        gr.grammar_rejections,
+        gr.final_state
+    );
+
+    // 4. TaylorSeer (order=2) WAM denoising feature forecasting + ert-parity SNR gate
+    let dim = 16;
+    let mut fc = DiffusionFeatureForecaster::new(ForecastMode::TaylorSeer { order: 2, interval: 4 }, dim);
+    let mut ref_all = Vec::new();
+    let mut est_all = Vec::new();
+    let mut buf = vec![0.0_f32; dim];
+    for step in 0..10 {
+        let t = (step as f32) * 0.1;
+        let exact: Vec<f32> = (0..dim).map(|i| ((i as f32) * 0.15 + t * 0.8).sin() + 0.5).collect();
+        if fc.should_compute(step, 0.1) {
+            fc.record_computed(&exact);
+            est_all.extend_from_slice(&exact);
+        } else {
+            fc.forecast_into(&mut buf);
+            est_all.extend_from_slice(&buf);
+        }
+        ref_all.extend_from_slice(&exact);
+    }
+    let parity = check_layer_parity(&ref_all, &est_all, 30.0);
+    println!(
+        "4. TaylorSeer (o=2): computed={} forecast={} speedup={:.2}x | SNR={:.2} dB Cos={:.6} gate={}",
+        fc.computed_steps,
+        fc.forecast_steps,
+        fc.speedup_ratio(),
+        parity.snr_db,
+        parity.cosine_sim,
+        parity.passed
+    );
+    assert!(parity.passed);
 }
 
 fn run_soak_validation(ticks: usize) {

@@ -135,9 +135,93 @@ impl DFlashSpeedupStats {
     }
 }
 
+use crate::adapters::grammar::{GrammarState, RuaGrammarFsm};
+
+/// Result of grammar-aware DFlash verification ensuring draft tokens satisfy tool schemas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrammarDFlashVerifyResult {
+    pub base: DFlashVerifyResult,
+    pub grammar_rejections: usize,
+    pub final_state: GrammarState,
+}
+
+/// Lossless greedy DFlash block verification coupled with `RuaGrammarFsm` constraints (RFC-0002 §3.4).
+///
+/// Accepts `draft_tokens[i]` only when it matches `target_tokens[i]` **and** is permitted by `fsm`.
+pub fn verify_dflash_block_with_grammar(
+    draft_tokens: &[u32],
+    target_tokens: &[u32],
+    vocab: &[&str],
+    fsm: &mut RuaGrammarFsm,
+) -> Result<GrammarDFlashVerifyResult, String> {
+    if target_tokens.len() != draft_tokens.len() + 1 {
+        return Err(format!(
+            "target_tokens.len() ({}) must equal draft_tokens.len() + 1 ({})",
+            target_tokens.len(),
+            draft_tokens.len() + 1
+        ));
+    }
+    let mut accepted = 0usize;
+    let mut grammar_rejections = 0usize;
+    while accepted < draft_tokens.len() {
+        let dt = draft_tokens[accepted];
+        if dt != target_tokens[accepted] {
+            break;
+        }
+        let tok_text = vocab
+            .get(dt as usize)
+            .ok_or_else(|| format!("draft token id {dt} out of vocab bounds {}", vocab.len()))?;
+        if !fsm.is_token_allowed(tok_text) {
+            grammar_rejections += 1;
+            break;
+        }
+        fsm.step_token(tok_text)?;
+        accepted += 1;
+    }
+
+    let corr = target_tokens[accepted];
+    if let Some(&corr_text) = vocab.get(corr as usize) {
+        if fsm.is_token_allowed(corr_text) {
+            let _ = fsm.step_token(corr_text);
+        }
+    }
+    let mut emitted = Vec::with_capacity(accepted + 1);
+    emitted.extend_from_slice(&draft_tokens[..accepted]);
+    emitted.push(corr);
+
+    Ok(GrammarDFlashVerifyResult {
+        base: DFlashVerifyResult {
+            accepted_draft_tokens: accepted,
+            emitted_tokens: emitted,
+        },
+        grammar_rejections,
+        final_state: fsm.state(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dflash_grammar_aware_verification_blocks_invalid_tool_draft() {
+        let vocab = [
+            "<tool_call>",
+            "{",
+            "\"name\":",
+            "\"grasp\",",
+            "\"bad_tool\",",
+            "\"arguments\":",
+        ];
+        let mut fsm = RuaGrammarFsm::default_rua_tools();
+        // Draft matches target verbatim up to index 3, where `"bad_tool",` violates schema.
+        let draft = [0u32, 1, 2, 4, 5];
+        let target = [0u32, 1, 2, 4, 5, 0];
+        let res = verify_dflash_block_with_grammar(&draft, &target, &vocab, &mut fsm).unwrap();
+        assert_eq!(res.base.accepted_draft_tokens, 3);
+        assert_eq!(res.grammar_rejections, 1);
+        assert_eq!(res.final_state, GrammarState::ToolName);
+    }
 
     #[test]
     fn dflash_verify_block_full_partial_and_zero_acceptance() {

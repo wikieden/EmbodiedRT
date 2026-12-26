@@ -331,9 +331,308 @@ impl StateVersionedMemory {
     }
 }
 
+/// Pre-allocated pool of fixed-size recurrent state slots for hybrid linear-attention layers
+/// (Gated DeltaNet / Mamba-2) paired with `PagedBlockTable` for Full GQA layers.
+pub struct RecurrentStatePool {
+    storage: Vec<f32>,
+    free_list: Vec<usize>,
+    slot_stride: usize,
+    max_slots: usize,
+}
+
+impl RecurrentStatePool {
+    pub fn new(max_slots: usize, slot_stride: usize) -> Self {
+        Self {
+            storage: vec![0.0_f32; max_slots * slot_stride],
+            free_list: (0..max_slots).rev().collect(),
+            slot_stride,
+            max_slots,
+        }
+    }
+
+    pub fn max_slots(&self) -> usize {
+        self.max_slots
+    }
+
+    pub fn free_count(&self) -> usize {
+        self.free_list.len()
+    }
+
+    pub fn alloc_slot(&mut self) -> Option<usize> {
+        self.free_list.pop()
+    }
+
+    pub fn free_slot(&mut self, slot: usize) {
+        if slot < self.max_slots && !self.free_list.contains(&slot) {
+            self.free_list.push(slot);
+        }
+    }
+
+    pub fn slot_slice(&self, slot: usize) -> &[f32] {
+        let base = slot * self.slot_stride;
+        &self.storage[base..base + self.slot_stride]
+    }
+
+    pub fn slot_slice_mut(&mut self, slot: usize) -> &mut [f32] {
+        let base = slot * self.slot_stride;
+        &mut self.storage[base..base + self.slot_stride]
+    }
+
+    pub fn copy_slot(&mut self, src: usize, dst: usize) {
+        if src == dst {
+            return;
+        }
+        let s = self.slot_stride;
+        self.storage.copy_within(src * s..(src + 1) * s, dst * s);
+    }
+}
+
+/// Outcome of committing a speculative verification block on a hybrid KV + recurrent state sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RollbackAction {
+    /// Entire draft block accepted: O(1) ping-pong swap `active_slot <-> draft_slot`.
+    FastSwapCommit,
+    /// Partial prefix accepted: `active_slot` stays uncorrupted; caller replays `replay_tokens`.
+    RecomputePrefix { replay_tokens: usize },
+    /// Zero draft tokens accepted: draft discarded, 1 target correction token emitted.
+    DiscardDraft,
+}
+
+/// Hybrid sequence state co-managing Full GQA `PagedBlockTable` blocks and ping-pong
+/// Gated DeltaNet / Mamba recurrent state slots for atomic speculative rollback (RFC-0002 §3.3).
+pub struct HybridSeqState {
+    pub paged_kv_blocks: Vec<usize>,
+    pub committed_tokens: usize,
+    pub active_slot: usize,
+    pub draft_slot: usize,
+    pub state_version: u64,
+}
+
+impl HybridSeqState {
+    pub fn new(paged_kv_blocks: Vec<usize>, pool: &mut RecurrentStatePool, state_version: u64) -> Option<Self> {
+        let active_slot = pool.alloc_slot()?;
+        let Some(draft_slot) = pool.alloc_slot() else {
+            pool.free_slot(active_slot);
+            return None;
+        };
+        Some(Self {
+            paged_kv_blocks,
+            committed_tokens: 0,
+            active_slot,
+            draft_slot,
+            state_version,
+        })
+    }
+
+    /// Snapshots `active_slot -> draft_slot` before speculative verification so in-place
+    /// recurrent updates during verification can never corrupt the committed state.
+    pub fn begin_speculative_verify(&self, pool: &mut RecurrentStatePool) {
+        pool.copy_slot(self.active_slot, self.draft_slot);
+    }
+
+    /// Atomically commits or rolls back speculative verification without corrupting `active_slot`.
+    pub fn commit_speculative(
+        &mut self,
+        _pool: &mut RecurrentStatePool,
+        accepted_tokens: usize,
+        block_size: usize,
+    ) -> RollbackAction {
+        if accepted_tokens >= block_size && block_size > 0 {
+            core::mem::swap(&mut self.active_slot, &mut self.draft_slot);
+            self.committed_tokens += accepted_tokens;
+            RollbackAction::FastSwapCommit
+        } else if accepted_tokens == 0 {
+            self.committed_tokens += 1;
+            RollbackAction::DiscardDraft
+        } else {
+            self.committed_tokens += accepted_tokens + 1;
+            RollbackAction::RecomputePrefix {
+                replay_tokens: accepted_tokens,
+            }
+        }
+    }
+
+    pub fn release(self, pool: &mut RecurrentStatePool) {
+        pool.free_slot(self.active_slot);
+        pool.free_slot(self.draft_slot);
+    }
+}
+
+/// 128-bit content fingerprint for disaggregated EPDG `EncoderCache` (RFC-0002 §3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MediaFingerprint {
+    pub modality: u8,
+    pub sensor_id: u16,
+    pub shape_hash: u32,
+    pub content_hash: u64,
+}
+
+impl MediaFingerprint {
+    pub fn from_bytes(modality: u8, sensor_id: u16, raw: &[u8], shape_hash: u32) -> Self {
+        Self {
+            modality,
+            sensor_id,
+            shape_hash,
+            content_hash: fnv1a_64(raw),
+        }
+    }
+}
+
+struct EncoderCacheEntry {
+    key: MediaFingerprint,
+    valid_len: usize,
+    last_access_tick: u64,
+}
+
+/// Pre-allocated zero-clone cache for ViT / Audio encoder embeddings across frames and turns.
+pub struct EncoderCache {
+    storage: Vec<f32>,
+    entries: Vec<Option<EncoderCacheEntry>>,
+    embedding_stride: usize,
+    tick: u64,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+impl EncoderCache {
+    pub fn new(max_entries: usize, embedding_stride: usize) -> Self {
+        let mut entries = Vec::with_capacity(max_entries);
+        entries.resize_with(max_entries, || None);
+        Self {
+            storage: vec![0.0_f32; max_entries * embedding_stride],
+            entries,
+            embedding_stride,
+            tick: 0,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    /// Zero-clone lookup returning a read-only slice into the pre-allocated embedding buffer.
+    pub fn get(&mut self, fp: MediaFingerprint) -> Option<&[f32]> {
+        self.tick += 1;
+        let idx = self
+            .entries
+            .iter()
+            .position(|e| e.as_ref().map(|x| x.key == fp).unwrap_or(false));
+        if let Some(i) = idx {
+            self.hits += 1;
+            let entry = self.entries[i].as_mut().unwrap();
+            entry.last_access_tick = self.tick;
+            let start = i * self.embedding_stride;
+            Some(&self.storage[start..start + entry.valid_len])
+        } else {
+            self.misses += 1;
+            None
+        }
+    }
+
+    /// Inserts (or updates) an encoder embedding in place, evicting the LRU slot when full.
+    pub fn insert(&mut self, fp: MediaFingerprint, embedding: &[f32]) -> &[f32] {
+        assert!(embedding.len() <= self.embedding_stride);
+        self.tick += 1;
+        let slot = self
+            .entries
+            .iter()
+            .position(|e| e.as_ref().map(|x| x.key == fp).unwrap_or(false))
+            .or_else(|| self.entries.iter().position(|e| e.is_none()))
+            .unwrap_or_else(|| {
+                self.entries
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, e)| e.as_ref().map(|x| x.last_access_tick).unwrap_or(0))
+                    .map(|(i, _)| i)
+                    .unwrap_or(0)
+            });
+        let start = slot * self.embedding_stride;
+        self.storage[start..start + embedding.len()].copy_from_slice(embedding);
+        self.entries[slot] = Some(EncoderCacheEntry {
+            key: fp,
+            valid_len: embedding.len(),
+            last_access_tick: self.tick,
+        });
+        &self.storage[start..start + embedding.len()]
+    }
+
+    pub fn hit_rate(&self) -> f64 {
+        let total = self.hits + self.misses;
+        if total == 0 {
+            0.0
+        } else {
+            (self.hits as f64) / (total as f64)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hybrid_seq_state_atomic_commit_and_rollback() {
+        let mut pool = RecurrentStatePool::new(2, 4);
+        let mut seq = HybridSeqState::new(vec![0, 1], &mut pool, 1).expect("alloc 2 slots");
+        assert_eq!(pool.free_count(), 0);
+        assert!(HybridSeqState::new(vec![2], &mut pool, 2).is_none());
+
+        pool.slot_slice_mut(seq.active_slot)
+            .copy_from_slice(&[1.0, 2.0, 3.0, 4.0]);
+
+        // 1. Full block accepted -> FastSwapCommit swaps active/draft in O(1)
+        seq.begin_speculative_verify(&mut pool);
+        pool.slot_slice_mut(seq.draft_slot)
+            .copy_from_slice(&[10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(
+            seq.commit_speculative(&mut pool, 16, 16),
+            RollbackAction::FastSwapCommit
+        );
+        assert_eq!(pool.slot_slice(seq.active_slot), &[10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(seq.committed_tokens, 16);
+
+        // 2. Partial accept -> active_slot stays bit-identical to pre-verify state
+        seq.begin_speculative_verify(&mut pool);
+        pool.slot_slice_mut(seq.draft_slot)
+            .copy_from_slice(&[99.0, 99.0, 99.0, 99.0]);
+        assert_eq!(
+            seq.commit_speculative(&mut pool, 5, 16),
+            RollbackAction::RecomputePrefix { replay_tokens: 5 }
+        );
+        assert_eq!(pool.slot_slice(seq.active_slot), &[10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(seq.committed_tokens, 22);
+
+        // 3. Zero accept -> DiscardDraft keeps active_slot intact
+        seq.begin_speculative_verify(&mut pool);
+        pool.slot_slice_mut(seq.draft_slot)
+            .copy_from_slice(&[-1.0, -2.0, -3.0, -4.0]);
+        assert_eq!(
+            seq.commit_speculative(&mut pool, 0, 16),
+            RollbackAction::DiscardDraft
+        );
+        assert_eq!(pool.slot_slice(seq.active_slot), &[10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(seq.committed_tokens, 23);
+
+        seq.release(&mut pool);
+        assert_eq!(pool.free_count(), 2);
+    }
+
+    #[test]
+    fn encoder_cache_zero_clone_hit_miss_and_lru_eviction() {
+        let mut ec = EncoderCache::new(2, 4);
+        let f1 = MediaFingerprint::from_bytes(1, 0, b"frame_static_a", 224);
+        let f2 = MediaFingerprint::from_bytes(1, 1, b"frame_wrist_b", 224);
+        let f3 = MediaFingerprint::from_bytes(1, 0, b"frame_dynamic_c", 224);
+        assert!(ec.get(f1).is_none());
+        ec.insert(f1, &[0.1, 0.2, 0.3]);
+        ec.insert(f2, &[0.4, 0.5]);
+        assert_eq!(ec.get(f1).unwrap(), &[0.1, 0.2, 0.3]);
+        // f2 is now LRU; inserting f3 evicts f2 while preserving f1
+        ec.insert(f3, &[0.7, 0.8, 0.9, 1.0]);
+        assert!(ec.get(f2).is_none());
+        assert_eq!(ec.get(f1).unwrap(), &[0.1, 0.2, 0.3]);
+        assert_eq!(ec.hits, 2);
+        assert_eq!(ec.misses, 2);
+        assert!((ec.hit_rate() - 0.5).abs() < 1e-9);
+    }
 
     #[test]
     fn state_versioned_memory_tracks_anchors_dirty_and_pruning() {
